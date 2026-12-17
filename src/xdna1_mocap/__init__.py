@@ -7,6 +7,7 @@ Public API:
 """
 
 from .expressions import ExpressionMapper, estimate_head_yaw, raw_metrics
+from .pose3d import InstantHMR, Pose3DSolver, Pose3DSolverConfig, preprocess_instanthmr
 from .trackers import (
     BodyCalibrator,
     BodyGeometry,
@@ -23,6 +24,10 @@ __all__ = [
     "ExpressionMapper",
     "estimate_head_yaw",
     "raw_metrics",
+    "InstantHMR",
+    "Pose3DSolver",
+    "Pose3DSolverConfig",
+    "preprocess_instanthmr",
     "BodyCalibrator",
     "BodyGeometry",
     "TrackerCalibration",

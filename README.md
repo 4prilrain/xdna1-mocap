@@ -7,8 +7,9 @@
 ```
 摄像头 (1280x720@30)
   ├─ YOLOv8n-pose head-cut XINT8 ── XDNA1 NPU (xdna1-pose) ── 2D COCO-17
-  │     └─ trackers.py: 2.5D 骨架求解 ── /tracking/trackers/1..8/{position,rotation}
-  │                                     └─ /tracking/trackers/head/rotation (yaw)
+  │     ├─ 默认：trackers.py 2.5D 骨架求解 ── /tracking/trackers/1..8/{position,rotation}
+  │     └─ 可选 3D：InstantHMR (CPU) ── pose3d.py ── 3D 位置+旋转、foot lock、原点/地面锚定
+  │                                     └─ /tracking/trackers/head/{position,rotation}
   └─ 由 COCO 头部关键点自动裁 ROI ── MediaPipe Face Mesh CPU FP32 (facemesh-xint8) ── 468 点
         └─ expressions.py: 468 → Unified Expressions 子集 → /tracking/face/v1 (102 字节 blob)
 ```
@@ -19,13 +20,16 @@
 
 | 测试 | 结果 |
 |---|---|
-| 单元测试（合成关键点 + 真 UDP 回环，不需要模型/硬件） | **30/30 通过** |
+| 单元测试（合成关键点 + 真 UDP 回环，不需要模型/硬件） | **40/40 通过** |
 | 离线 `bus.jpg`，NPU pose，`--dry-run` | NPU 加载 1.46 s，warmup 13.2 ms，单帧总耗时 23.3 ms；最强目标 `full_body`，8 个身体 tracker + head 全部生成；`meters_per_pixel=0.003471` |
 | **实机摄像头 90 帧**（头肩近景，NPU pose + CPU FP32 面捕，20 帧中性校准） | 3.018 s，**29.82 fps**（受 30 fps 摄像头限制）；pose 100% 检出，face 70/90 帧（校准 20 帧跳过，检出帧 presence 均值 22.08）；中位耗时 pose 19.73 ms / face 5.90 ms / solve 0.07 ms / send 0.21 ms / 总计 25.98 ms |
 | 实机帧模式与输出 | 当前头肩构图 → `mode=head_only`（不伪造身体 tracker）；head yaw 校准后末帧 -4.95° |
 | 真 UDP 监听（`127.0.0.1:9500`） | 收到 **160 包** = 90 × `/tracking/trackers/head/rotation` + 70 × `/tracking/face/v1`；face blob 全部恰好 **102 字节**，可解码 |
 | 真实全身图（`bus.jpg`） | 8 个身体 tracker（hip/chest/feet/knees/elbows）+ head 生成，位置按盒高比例换算 |
-| **公开视频全身验证**（Wikimedia Commons 固定机位全身视频，1280×720@25fps，526 帧，`--body-calib 60 --smooth 1 --no-face`） | **34.13 fps** 吞吐（含解码与写标注视频）；pose 100% 检出、均值 0.9316；校准 60 帧后 **466 帧 `full_body`**，8 个身体 tracker 覆盖率 100%；hip Y 0.44–1.09 m（站立 ~1.0 m、深蹲 0.53 m），hip X 不再钉死为 0；详见 [docs/VIDEO_VERIFICATION.md](docs/VIDEO_VERIFICATION.md) |
+| **公开视频全身验证（2.5D）**（Wikimedia Commons 固定机位全身视频，1280×720@25fps，526 帧，`--body-calib 60 --smooth 1 --no-face`） | **34.13 fps** 吞吐（含解码与写标注视频）；pose 100% 检出、均值 0.9316；校准 60 帧后 **466 帧 `full_body`**，8 个身体 tracker 覆盖率 100%；hip Y 0.44–1.09 m（站立 ~1.0 m、深蹲 0.53 m），hip X 不再钉死为 0；详见 [docs/VIDEO_VERIFICATION.md](docs/VIDEO_VERIFICATION.md) |
+| **公开视频 3D 验证（Adowa 舞蹈，1920×1080@25fps，929 帧，`--pose3d-model ... --pose3d-provider cpu --smooth 0.6`）** | **13.85 fps**（67.07 s）；929/929 帧 `full_body_3d`，8 身体 tracker + head position/rotation 覆盖率 100%；含转身/背对（hip yaw 覆盖 −180°…+180°）与机位移动；pose 中位 18.3 ms、pose3d（InstantHMR CPU FP32）48.3 ms、total 68.5 ms；主角筛选修复后抽帧 16/16 均锁定舞者；详见 [docs/VIDEO_VERIFICATION.md](docs/VIDEO_VERIFICATION.md) |
+| 公开视频 3D 失败样本（空手道远摄 640×480） | 人物框仅 43×108–70×169 px 时 InstantHMR `cam_trans` 发散（z 7.7–12.5 m、x ±3.5 m），**小目标不可用**；3D 模式需要人物像素高度足够（Adowa 有效样本约 500–700 px） |
+| InstantHMR XDNA1 NPU 评估 | 静态 FP32 编译产物实际为 CPU fallback；默认 Quark XINT8 量化后 `joints_cam` 平均误差 **0.707 m** 且 CPU 更慢（210 ms vs 116 ms），精度不可用；XINT8 的 VitisAI NPU 编译运行 18+ 分钟未产出有效 xmodel（0 字节），**尚未在 XDNA1 上跑通 3D NPU** |
 | 实机摄像头全身 FBT | 尚未做（本机摄像头只有头肩构图；用户不方便后退到 2–2.5 m，改用公开视频验证） |
 | VRChat 客户端内验证 | **尚未做**：本次测试期间 VRChat/Steam/SteamVR 均未运行，只验证到真实 UDP 包层 |
 
@@ -93,8 +97,24 @@ python -m xdna1_mocap `
 ```
 
 - `--video`：读取离线视频（webm/mp4 等 OpenCV 可解码格式），`--frames 0` 表示处理全部帧；`--out-video` 写出标注视频，`--out` 写出末帧预览图。
-- 摘要 JSON 新增 `tracker_modes`、`tracker_coverage`、`tracker_position_ranges`、`body_calibration_progress` 和 `body_geometry`，用于核对每帧模式、各 tracker 覆盖率与米制坐标范围。
+- 摘要 JSON 新增 `tracker_modes`、`tracker_coverage`、`tracker_position_ranges`、`tracker_rotation_ranges`、`body_calibration_progress` 和 `body_geometry`，用于核对每帧模式、各 tracker 覆盖率、米制坐标与旋转范围。
 - 公开测试视频来源、许可（CC BY-SA 4.0，Wikimedia Commons，作者 Cavemantraining）、帧数差异（容器 552 帧 / OpenCV 实解 526 帧）、首轮暴露的问题与修复前后数据见 [docs/VIDEO_VERIFICATION.md](docs/VIDEO_VERIFICATION.md)。测试视频本身不随仓库分发。
+
+### 3D trackers（实验，InstantHMR CPU）
+
+给 `python -m xdna1_mocap` 增加 `--pose3d-model <instanthmr_fp32_static.onnx>` 即进入 3D 模式（替代默认 2.5D 求解）：由 2D 检测框裁 224×224 送入 InstantHMR，输出 MHR70 3D 关节 → 8 个 VRChat tracker 的 3D 位置 + 旋转（含 yaw 转身）、head 位置/旋转；根节点做低通与异常跳变门控，骨架以局部骨架最低脚踝为地面（`y=0`），初始 12 帧中位水平位置锚定 play-space 原点。3D 模式不需要 `--body-calib`。
+
+```powershell
+python -m xdna1_mocap `
+  --video D:\RyzenAI-Test\ref\videos\adowa_dance_01.webm `
+  --pose-model ...\yolov8n-pose_cut_xint8.onnx --pose-provider npu `
+  --xclbin ...\4x4_genuine.xclbin --cache-dir ...\cache_pose `
+  --pose3d-model D:\RyzenAI-Test\ref\models3d\instanthmr_fp32_static.onnx `
+  --pose3d-provider cpu --no-face --no-face-blob --smooth 0.6 `
+  --dry-run --frames 0
+```
+
+模型准备（本地离线转换，不随仓库分发）：Hugging Face `momolesang/InstantHMR` 的 `instanthmr.onnx`（FP16，输入 `image [1,3,224,224]` + `cliff_cond [1,3]`）→ 静态 FP32 ONNX。**默认权重许可是 CC BY-NC 4.0（仅非商用开源）**；商用需换 Apache-2.0 的 `instanthmr_medium_commercial`（精度更低）。模型只在 CPU 上可用：本机实测静态 FP32 的 VitisAI 编译产物全部 `NO DPU Subgraph Create!`，实际是 CPU fallback；Quark XINT8 精度不可用，XINT8 NPU 编译未产出有效 xmodel，详见 [docs/VIDEO_VERIFICATION.md](docs/VIDEO_VERIFICATION.md)。
 
 ### 离线单图 / 冒烟测试
 
@@ -122,7 +142,7 @@ python scripts\osc_listen.py --port 9000 --seconds 5
 
 ## 当前能力与限制
 
-**能做：**
+**默认 2.5D 能做的：**
 
 - XDNA1 NPU 姿态检测（YOLOv8n-pose，XINT8，head-cut 9 输出），~20 ms/帧；CPU 面捕 468 点，~6 ms/帧；总流水线 1280×720 下 30 fps 跑满摄像头。
 - 2D COCO-17 → 2.5D 身体 tracker 位置：`--body-calib` 标定后使用固定 `meters_per_pixel`、冻结地面线与画面中心水平原点，`+Y` 向上、`+X` 向右、地面为 Y=0；髋/胸/双脚/双膝/可选双肘。未标定时退回 `user_height_m` / 人物框高度逐帧换算（仅建议单图或临时测试）。
@@ -130,13 +150,21 @@ python scripts\osc_listen.py --port 9000 --seconds 5
 - 468 点 → 16 个 Unified Expressions 键的几何启发式映射：`EyeClosed/EyeWide/BrowInnerUp/BrowOuterUp/BrowLowerer/JawOpen/MouthClosed/MouthCornerPull/MouthFrown`（左/右）；其余 86 键补 0 占位，凑满 102 字节。
 - 真实 UDP OSC 输出，head yaw 与中性表情支持校准。
 
+**实验 3D 模式（`--pose3d-model`）能做的：**
+
+- 单目 3D 人体重建（InstantHMR MHR70）→ 8 个 tracker 的 3D 位置 + 关节/根节点旋转（`hip/chest` 输出 yaw、pitch、roll；双脚输出旋转并带 foot lock；膝盖/肘部 tracker 位置独立、旋转暂复用 hip/chest 朝向），支持转身/背对（公开视频验证 hip yaw 覆盖 ±180°）、前后走（相对 play-space 位移）和蹲起。
+- 每帧以局部骨架最低脚踝重建地面 `y=0`，初始 12 帧水平中位锚定原点；根节点低通（`alpha=0.4`）与异常跳变门控（单帧位移 >0.25 m、距离 >1.0 m 保持并在 10 帧后重捕获）；运动学平滑与单帧角速度限幅。
+- 多人/围观场景的“主角”筛选：置信度、下三分之一位置（脚在画面下部）、画面水平中心、框大小、贴边/顶边裁剪惩罚，配合连续性门控和 5 帧丢失保持，避免短时漏检跳到背景人群。
+
 **还不能：**
 
-- **不是 3D 动捕**：单目 2.5D 基线所有 tracker 的 Z=0，身体旋转全为 0，只适合画面平面内的左右/上下/蹲起/抬手；前后迈步、转身、精细 3D 姿态需要单目 3D lifter（如 MotionBERT/RTMPose3D/HMR 类）或多相机。
-- 身体位置没有滤波，关键点抖动会直接传到 tracker；脸部表情只有 EMA 平滑。
+- **默认仍是 2.5D**：不加 `--pose3d-model` 时 Z=0、身体旋转为 0，只适合画面平面内的左右/上下/蹲起/抬手；固定 `--body-calib` 假设机位、距离不变。
+- **3D 目前只在 CPU 跑**（InstantHMR FP32，约 48 ms/帧，整链路 13.85 fps @1080p）：XDNA1 NPU 路线尚未打通；XINT8 量化误差 0.707 m 不可用。3D 模式下膝盖/肘部旋转为占位（复用 hip/chest），脚部旋转范围较小，精细肢体扭转未验证。
+- **3D 绝对尺度/深度会漂移**：Adowa 全片（手持机位+舞者前移）hip z 漂到 −0.63…3.27 m，属于相对运动估计而非卷尺精度；远距离小目标（人物框高 <~200 px）HMR 会发散，3D 模式应保证全身像素高度充足。
+- 身体位置仅根节点有滤波，关键点抖动仍会传到部分 tracker；脸部表情只有 EMA 平滑。
 - 面捕只覆盖 16 键，没有 EyeLook 眼动、Cheek、LipFunnel/Pucker、Tongue、Jaw 左右/前后；眼镜反光、强逆光、运动模糊会降低 presence 或让表情漂移；面捕仍走 CPU FP32（`facemesh-xint8` 已实测 XDNA1 NPU 误差 30.77 px 不可用）。
-- 全身 `full_body` 已在公开固定机位全身视频（526 帧，站姿/过顶举/深蹲/弯腰）上验证轨迹合理性与 8 点覆盖率，但**没有在实机摄像头全身构图下实测**（本机摄像头只能头肩入镜）；VRChat 客户端内也尚未实测。固定 `--body-calib` 假设机位、人物与距离不变；单目尺度依赖 `user_height_m` 与躯干比例假设（0.2857），过顶举臂时肘部估算偏高，前后迈步/转身仍无 Z 与身体旋转。
-- 单人物（取最高分检测）；姿态阈值默认 0.35；不处理多人切换。
+- 全身 `full_body` 已在公开视频上验证，但**没有在实机摄像头全身构图下实测**（本机摄像头只能头肩入镜）；VRChat 客户端内也尚未实测。
+- 姿态阈值默认 0.35；极端遮挡、多人进出画时主角筛选仍需调参（可用 `PipelineConfig` 的 `subject_center_sigma` / `subject_min_bottom` / `subject_hold_frames` 调整）。
 
 ## 开发与测试
 
@@ -146,21 +174,22 @@ $env:PYTHONPATH = "$root\xdna1-mocap\src;$root\xdna1-pose;$root\facemesh-xint8;$
 python -m unittest discover -s tests -v
 ```
 
-30 个测试覆盖：几何表情映射（中性、单眼闭合、睁大、张嘴、微笑/皱眉、抬眉/压眉）、head yaw、全身/半身门控与米制坐标换算、水平运动保留（固定画面中心原点）、固定几何覆盖、`BodyCalibrator`（p90 躯干标定、过滤残缺身体）、OSC tracker/head/face 消息发送、校准帧门控、身体校准门控、人脸丢失复位、EMA 平滑、真实 UDP 回环解码。
+40 个测试覆盖：几何表情映射（中性、单眼闭合、睁大、张嘴、微笑/皱眉、抬眉/压眉）、head yaw、全身/半身门控与米制坐标换算、水平运动保留（固定画面中心原点）、固定几何覆盖、`BodyCalibrator`（p90 躯干标定、过滤残缺身体）、OSC tracker/head/face 消息发送、校准帧门控、身体校准门控、人脸丢失复位、EMA 平滑、真实 UDP 回环解码；以及 3D 链路：InstantHMR 预处理/裁剪、面向相机的 identity 与脚底地面锚定、yaw 旋转与深度平移、foot lock 与抬脚释放、单帧翻转限速、根节点异常保持/重捕获、主角筛选与短时丢失保持、3D 流水线 OSC 输出与摘要统计。
 
 ## 目录
 
 ```
 src/xdna1_mocap/
   __main__.py      CLI：摄像头/离线视频/离线图 → 流水线 → OSC，JSON 摘要 + 预览图/标注视频
-  pipeline.py      单帧编排：pose/face ROI、身体与面部校准、平滑、OSC 发送、标注
+  pipeline.py      单帧编排：pose/face ROI、身体与面部校准、主角筛选、平滑、OSC 发送、标注
+  pose3d.py        InstantHMR 预处理/推理、MHR70 → 8 点 3D tracker + head（位置/旋转/foot lock/锚定/滤波）
   expressions.py   468 landmarks → Unified Expressions 子集 + head yaw
   trackers.py      COCO-17 → VRChat 8 点 tracker 位置求解、全身门控与 BodyCalibrator
 scripts/osc_listen.py   本地 OSC 抓包/解码探针
-docs/VIDEO_VERIFICATION.md  公开视频验证方法、许可、数据与局限
-tests/                   30 个离线单元测试 + UDP 回环
+docs/VIDEO_VERIFICATION.md  公开视频验证方法、许可、数据与局限（2.5D / 3D / NPU 评估）
+tests/                   40 个离线单元测试 + UDP 回环
 ```
 
 ## 许可
 
-代码 Apache-2.0。模型权重不随本仓库分发：`face_landmark_barracuda.onnx` 来自 `keijiro/FaceLandmarkBarracuda`（Apache-2.0，见 `facemesh-xint8` 仓库的 NOTICE）；`yolov8n-pose` 权重来自 `jdominick05/ignite-xdna`（AGPL-3.0），由 `xdna1-pose` 的下载脚本获取；AMD xclbin 不在任何仓库内分发。
+代码 Apache-2.0。模型权重不随本仓库分发：`face_landmark_barracuda.onnx` 来自 `keijiro/FaceLandmarkBarracuda`（Apache-2.0，见 `facemesh-xint8` 仓库的 NOTICE）；`yolov8n-pose` 权重来自 `jdominick05/ignite-xdna`（AGPL-3.0），由 `xdna1-pose` 的下载脚本获取；InstantHMR 默认权重为 **CC BY-NC 4.0（仅非商用）**，商用请改用 Apache-2.0 的 `instanthmr_medium_commercial`；AMD xclbin 不在任何仓库内分发。

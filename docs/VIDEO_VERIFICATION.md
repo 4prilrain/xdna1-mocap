@@ -90,3 +90,66 @@ python -m xdna1_mocap `
 - 单元测试：**30/30 通过**（新增固定画面中心原点、固定几何覆盖、`BodyCalibrator` p90 标定与残缺身体拒绝、流水线身体校准门控等 5 项）。
 - 本地产物（不入库）：`D:\RyzenAI-Test\live\kettlebell_cal_summary.json`、`kettlebell_cal_stderr.log`、`video_annotated_kettlebell_cal.mp4`、`video_last_kettlebell_cal.jpg`、`video_contact_kettlebell_cal.jpg`（抽帧含骨架与 hip 高度标注）。
 - 尚未验证：实机摄像头全身构图（本机摄像头仅头肩入镜）、脸部/表情在该视频上的表现（本轮 `--no-face`）、VRChat 客户端内 FBT 对齐。
+
+## 6. 3D 路线公开视频验证（2026-12-17）
+
+2.5D 只覆盖固定机位、Z=0；为验证转身、背对、机位和距离变化，新增 InstantHMR + `pose3d.py` 3D 路线（`--pose3d-model`，CPU FP32），并用以下公开视频测试。
+
+### 6.1 测试视频与许可
+
+- **Adowa Dance 01.webm**（主验证）：Wikimedia Commons <https://commons.wikimedia.org/wiki/File:Adowa_Dance_01.webm>，作者 **Quami43**，许可 **CC BY-SA 4.0**，1920×1080@25 fps，OpenCV 实解 929 帧（约 37 s）。画面为单人（小男孩）在中央跳舞，含正面/背面/转身与手持机位变化；背景有围观人群和手机遮挡。视频仅本地保存，不入库；如分发抽帧或标注图需保留作者/许可/来源并注明修改。
+- **Karate, Hean Sandan.webm**（负样本）：Wikimedia Commons，许可 **CC BY-SA 4.0**，640×480@25 fps，733 帧，固定远景空手道演示。用于检验远距离小目标。
+
+### 6.2 运行命令
+
+```powershell
+$env:PYTHONPATH = "<repo>\xdna1-mocap\src;<repo>\xdna1-pose;<repo>\facemesh-xint8;<repo>\vrc-osc-bridge\src"
+python -m xdna1_mocap `
+  --video D:\RyzenAI-Test\ref\videos\adowa_dance_01.webm `
+  --pose-model D:\RyzenAI-Test\models_ignite\yolov8n-pose\yolov8n-pose_cut_xint8.onnx `
+  --pose-provider npu --xclbin D:\RyzenAI-Test\xclbins\phoenix\4x4_genuine.xclbin `
+  --cache-dir D:\RyzenAI-Test\cache_pose --pose-cache-key xdna1_pose_v1 `
+  --pose3d-model D:\RyzenAI-Test\ref\models3d\instanthmr_fp32_static.onnx --pose3d-provider cpu `
+  --no-face --no-face-blob --dry-run --smooth 0.6 --frames 0
+```
+
+### 6.3 Adowa 结果（929 帧，最终版主角筛选）
+
+| 指标 | 数值 |
+|---|---|
+| 总耗时 / 吞吐 | **67.07 s / 13.85 fps**（1080p 解码 + NPU 2D pose + CPU InstantHMR） |
+| 单帧中位耗时 | pose 18.34 ms，pose3d 48.26 ms，total 68.51 ms |
+| pose 检出率 / 分数均值 | 100% / 0.8784 |
+| tracker 模式 | **929/929 帧 `full_body_3d`** |
+| 覆盖率 | 8 个身体 tracker + head position/rotation 均 **929/929** |
+| hip 位置范围 (m) | x −0.42…1.22，y 0.25…0.74，z −0.63…3.27 |
+| 脚部 y 范围 (m) | 0.00…0.33（min 为地面锚定 0） |
+| hip / chest yaw 范围 | −180.0°…+179.9°（覆盖正面、侧面、背对） |
+| 主角框（全片 929 帧） | 框底 y2 ≥ 0.666×画面高度（全部为前景舞者区域），cx 0.24–0.70；抽帧联系表 16/16 骨架落在舞者身上，未见跳到围观者 |
+
+最终抽帧图（16 帧，含 f000 正面、f232 侧倾、f348 背对、f580/f812 背对、f870 正面）在 `D:\RyzenAI-Test\live\adowa_3d_contact.jpg`，逐帧 box/hip/rotation 在 `adowa_3d_trace.json`，CLI 摘要为 `adowa_3d_v3.json`。这些本地图片/视频衍生帧不进入仓库。
+
+### 6.4 3D 验证发现并修复的问题
+
+1. **HMR 相机平移噪声导致骨架拉伸/压缩**：初版直接把 hip 绝对坐标当根节点，肢体随根平移缩放。现骨架改为 hip-relative，根节点只负责 x/z 平移，并做低通（alpha=0.4）+ 异常跳变门控（单帧 >0.25 m 或距上次 >1.0 m 时保持，10 帧后重捕获）。
+2. **俯仰/手持导致垂直位置乱飘**：旧结果 hip y 最高到 2.32 m。现每帧以局部骨架最低脚踝为地面重建 y，`anchor_origin=True` 时用初始 12 帧水平中位锚定原点并令地面 y=0；修正后 Adowa hip y 0.25–0.74 m、脚底不低于 0（膝关节偶有 −0.005 m 数值）。
+3. **多人场景选到围观者**：旧 max-score 选人大量跳到背景人群（框顶 y1≈0、框底 y2 450–580）。先后加入中心/面积/连续性先验后仍会因短暂漏检锁到画面边缘路人。最终实现：下三分之一前景先验（脚在画面下部）、中心先验（σ=0.22）、框大小、顶边/左右贴边惩罚、连续性门控（水平/垂直距离 ≤0.22 匹配）、5 帧丢失保持，以及丢失后只从“中心前景且高度 ≥15% 画面”的候选中重捕获。修复后全片框底 y2 ≥ 0.666H、抽帧 16/16 正确。
+4. **远距离小目标失效（负样本结论）**：Karate Hean Sandan（640×480）人物框仅 43×108–70×169 px，InstantHMR `cam_trans` 发散到 z 7.7–12.5 m、x ±3.5 m，hip y 异常，输出不可用。结论：3D 路线要求人物像素高度充足（本次 Adowa 有效样本约 500–700 px），不能用于远景小目标。
+
+### 6.5 3D 已知限制
+
+- Adowa 机位手持移动 + 舞者前移导致根节点 z 漂到 3.27 m（舞者实际前移约 1 m），说明当前深度是单目相对估计、会随镜头运动和尺度歧义漂移，不能当卷尺精度；VRChat 固定机位下可用作相对位移。
+- 膝盖/肘部 tracker 位置来自 MHR70，但旋转暂复用 hip/chest 朝向（占位）；脚部旋转范围较小，精细扭转未验证。
+- 跳跃/腾空会被局部最低脚踝锚定强行压回地面（局部骨架无法区分起跳与地面抬升），属于已知限制。
+- 3D 仍是 CPU FP32，未在 XDNA1 NPU 上跑通（见第 7 节）；InstantHMR 默认权重 CC BY-NC 4.0，仅非商用。
+
+## 7. InstantHMR 的 XDNA1 NPU 评估（未跑通）
+
+| 尝试 | 结果 |
+|---|---|
+| 原始 FP16 `instanthmr.onnx` → VitisAI | 纯 CPU fallback，无 NPU 子图 |
+| 静态 FP32 `instanthmr_fp32_static.onnx`（1185 nodes）→ VitisAI | 编译约 352 s，生成 161 MB xmodel，但日志大量 `NO DPU Subgraph Create!`；输出与 CPU max diff=0、单次约 260.9 ms → 实际仍是 CPU fallback |
+| Quark 默认 XINT8（`instanthmr_fp32_static_xint8.onnx`，42.18 MB，1794 Dequantize / 1058 Quantize / 317 Conv） | CPU 精度对比 8 帧：`joints_cam` 平均误差 **0.707 m**（p95 1.09，max 1.18）、`joints_2d` 约 12.6 px、shape maxdiff 0.60；CPU 延迟 FP32 115.8 ms → XINT8 210.1 ms（更慢）。精度不可用 |
+| XINT8 → VitisAI NPU 编译（`test_instanthmr_xint8_npu.py`） | 运行 18+ 分钟未产出有效结果，缓存仅 4×4 xclbin 与 0 字节 `compiled.*.xmodel`，随后设备离线进程消失；无 NPU 延迟/精度数据，**不能宣称 XINT8 在 XDNA1 上跑通** |
+
+结论：当前 XDNA1（10 TOPS INT8，4×4 Phoenix）上 InstantHMR 路线未建立可用 NPU 方案；3D 模式暂时走 CPU FP32（约 48 ms/帧）。后续可评估更小/更适合 NPU 的 3D lifter（如 RTMW3D-x，未下载验证）或换用 Apache-2.0 的 `instanthmr_medium_commercial`（精度更低）再试量化。

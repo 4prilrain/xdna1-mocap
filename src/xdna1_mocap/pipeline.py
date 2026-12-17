@@ -1,6 +1,7 @@
 """End-to-end per-frame pipeline: pose -> trackers + face -> expressions -> OSC."""
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -41,6 +42,10 @@ class PipelineConfig:
     yaw_offset_deg: float = 0.0
     smooth_alpha: float = 0.5  # 1.0 = no smoothing, lower = smoother/slower
     body_calib_frames: int = 0  # upright full-body samples; 0 = legacy per-frame bbox scale
+    subject_tracking: bool = True  # prefer central, large, temporally consistent person
+    subject_center_sigma: float = 0.22  # horizontal centrality prior (fraction of width)
+    subject_min_bottom: float = 0.50  # prefer feet in the lower half (foreground subject)
+    subject_hold_frames: int = 5  # reuse last subject box across short detector dropouts
 
 
 @dataclass
@@ -80,11 +85,19 @@ class MocapPipeline:
         config: PipelineConfig | None = None,
         tracker_calibration: TrackerCalibration | None = None,
         mapper: ExpressionMapper | None = None,
+        pose3d: Any = None,
+        solver3d: Any = None,
     ):
         self.pose = pose_estimator
         self.face = face_estimator
         self.osc = osc
         self.config = config or PipelineConfig()
+        self.pose3d = pose3d
+        if pose3d is not None and solver3d is None:
+            from .pose3d import Pose3DSolver, Pose3DSolverConfig
+
+            solver3d = Pose3DSolver(Pose3DSolverConfig(smooth_alpha=self.config.smooth_alpha))
+        self.solver3d = solver3d
         self.tracker_calibration = tracker_calibration or TrackerCalibration(
             user_height_m=self.config.user_height_m
         )
@@ -96,15 +109,110 @@ class MocapPipeline:
         self._prev_expr: dict[str, float] = {}
         self._prev_yaw: float | None = None
         self._face_lost_sent = False
+        self._last_subject_center: tuple[float, float] | None = None
+        self._last_subject_det: Any = None
+        self._subject_missing = 0
         self._body_calibrator: BodyCalibrator | None = None
         self._body_geometry: BodyGeometry | None = None
-        if self.config.body_calib_frames > 0:
+        if pose3d is None and self.config.body_calib_frames > 0:
             self._body_calibrator = BodyCalibrator(
                 target_frames=self.config.body_calib_frames,
                 calibration=self.tracker_calibration,
             )
 
     # ------------------------------------------------------------------ helpers
+    def _select_subject(self, dets: list[Any], frame_shape: tuple[int, ...]) -> Any:
+        """Pick the mocap subject among crowd detections, not just max confidence.
+
+        Favours confidence, foreground placement (feet in the lower part of the
+        frame), horizontal centrality, box size, and temporal continuity. Short
+        detector dropouts hold the previous subject box instead of jumping to a
+        background bystander.
+        """
+        height = max(1, int(frame_shape[0]))
+        width = max(1, int(frame_shape[1]))
+        cfg = self.config
+        sigma = max(0.05, float(cfg.subject_center_sigma))
+        items: list[tuple[Any, float, float, float, bool, bool]] = []
+        for det in dets:
+            try:
+                x1, y1, x2, y2 = [float(v) for v in det.xyxy]
+            except Exception:
+                continue
+            bw, bh = max(1.0, x2 - x1), max(1.0, y2 - y1)
+            cx, cy = (x1 + x2) * 0.5 / width, (y1 + y2) * 0.5 / height
+            score = float(np.clip(float(getattr(det, "score", 0.0)), 0.0, 1.0))
+            center_prior = math.exp(-0.5 * ((cx - 0.5) / sigma) ** 2)
+            bottom_prior = 0.3 + 0.7 * float(np.clip((y2 / height - 0.50) / 0.40, 0.0, 1.0))
+            top_crop = 0.5 if y1 < 0.03 * height else 1.0
+            edge_pen = 0.5 if (x1 <= 0.01 * width or x2 >= 0.99 * width) else 1.0
+            size_w = 0.4 + min(1.0, bh / height)
+            base = (score ** 2) * center_prior * bottom_prior * size_w * top_crop * edge_pen
+            foreground = y2 >= cfg.subject_min_bottom * height
+            plausible = foreground and abs(cx - 0.5) <= 0.30 and bh >= 0.15 * height
+            items.append((det, base, cx, cy, foreground, plausible))
+
+        if not items:
+            return dets[0]
+
+        # Prefer foreground candidates when at least one exists; fall back to all.
+        foreground_pool = [it for it in items if it[4]]
+        pool = foreground_pool if foreground_pool else items
+        plausible_pool = [it for it in items if it[5]]
+
+        def pick(cands: list[tuple[Any, float, float, float, bool, bool]], gate: bool) -> tuple[Any, float, float]:
+            best: tuple[Any, float, float] | None = None
+            best_w = -1.0
+            for det, base, cx, cy, _, _ in cands:
+                weight = base
+                if gate and self._last_subject_center is not None:
+                    dx = cx - self._last_subject_center[0]
+                    dy = cy - self._last_subject_center[1]
+                    weight *= 0.25 + 0.75 * math.exp(-0.5 * ((dx / 0.14) ** 2 + (dy / 0.14) ** 2))
+                if weight > best_w:
+                    best_w = weight
+                    best = (det, cx, cy)
+            assert best is not None
+            return best
+
+        if self._last_subject_center is not None and self._last_subject_det is not None:
+            gated = []
+            for det, base, cx, cy, _, _ in pool:
+                dx = cx - self._last_subject_center[0]
+                dy = cy - self._last_subject_center[1]
+                if dx * dx + dy * dy <= 0.22 ** 2:
+                    gated.append((det, base, cx, cy, True, True))
+            if gated:
+                det, cx, cy = pick(gated, gate=True)
+                self._last_subject_center = (cx, cy)
+                self._last_subject_det = det
+                self._subject_missing = 0
+                return det
+            hold = max(0, int(cfg.subject_hold_frames))
+            if self._subject_missing < hold:
+                self._subject_missing += 1
+                return self._last_subject_det
+            # After a dropout, only reacquire a plausible central foreground
+            # person; otherwise keep holding briefly instead of locking onto an
+            # edge bystander in a crowd scene.
+            if plausible_pool:
+                det, cx, cy = pick(plausible_pool, gate=False)
+            elif self._subject_missing < hold + 40:
+                self._subject_missing += 1
+                return self._last_subject_det
+            else:
+                det, cx, cy = pick(pool, gate=False)
+            self._last_subject_center = (cx, cy)
+            self._last_subject_det = det
+            self._subject_missing = 0
+            return det
+
+        det, cx, cy = pick(pool, gate=False)
+        self._last_subject_center = (cx, cy)
+        self._last_subject_det = det
+        self._subject_missing = 0
+        return det
+
     def _face_roi(self, frame_shape: tuple[int, ...], det: Any) -> tuple[float, float, float]:
         cfg = self.config
         height, width = int(frame_shape[0]), int(frame_shape[1])
@@ -176,7 +284,10 @@ class MocapPipeline:
         if self.pose is not None:
             dets = self.pose.predict(frame_bgr) or []
             if dets:
-                det = max(dets, key=lambda d: float(getattr(d, "score", 0.0)))
+                if cfg.subject_tracking:
+                    det = self._select_subject(dets, frame_bgr.shape)
+                else:
+                    det = max(dets, key=lambda d: float(getattr(d, "score", 0.0)))
                 result.pose_score = float(getattr(det, "score", 0.0))
         result.timings_ms["pose"] = (time.perf_counter() - t0) * 1000.0
         result.detection = det
@@ -220,7 +331,11 @@ class MocapPipeline:
         # 3) Tracker solve
         t0 = time.perf_counter()
         if det is not None:
-            if self._body_calibrator is not None and self._body_geometry is None:
+            if self.pose3d is not None:
+                hmr = self.pose3d.infer(frame_bgr, getattr(det, "xyxy"))
+                result.timings_ms["pose3d"] = float(getattr(hmr, "inference_ms", 0.0))
+                solution = self.solver3d.solve(hmr.joints_cam)
+            elif self._body_calibrator is not None and self._body_geometry is None:
                 geo = self._body_calibrator.add(det, frame_bgr.shape)
                 result.body_calibrating = True
                 result.body_calibration_progress = self._body_calibrator.progress

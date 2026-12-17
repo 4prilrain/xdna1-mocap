@@ -64,6 +64,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--face-calib", type=int, default=0, help="neutral calibration frames (e.g. 30)")
     p.add_argument("--yaw-offset", type=float, default=0.0, help="manual head yaw offset in degrees")
     p.add_argument("--body-calib", type=int, default=0, help="full-body calibration window in frames (e.g. 60 ≈ 2s; 0 = per-frame bbox scale)")
+    p.add_argument("--pose3d-model", help="InstantHMR MHR70 ONNX; enables 3D trackers (positions + rotations)")
+    p.add_argument("--pose3d-provider", choices=["cpu", "npu"], default="cpu")
+    p.add_argument("--pose3d-xclbin", help="Phoenix 4x4 xclbin for 3D NPU (defaults to --xclbin)")
+    p.add_argument("--pose3d-cache-dir", help="VitisAI cache dir for 3D model")
+    p.add_argument("--pose3d-cache-key", default="xdna1_instanthmr_v1")
     p.add_argument("--no-face", action="store_true")
 
     p.add_argument("--no-trackers", action="store_true", help="do not send OSC trackers")
@@ -101,9 +106,12 @@ def _median_dict(samples: list[dict[str, float]]) -> dict[str, float]:
     return out
 
 
-def _tracker_stats(results: list[FrameResult]) -> tuple[dict[str, int], dict[str, dict[str, list[float]]]]:
+def _tracker_stats(
+    results: list[FrameResult],
+) -> tuple[dict[str, int], dict[str, dict[str, list[float]]], dict[str, dict[str, list[float]]]]:
     coverage: dict[str, int] = {}
     ranges: dict[str, dict[str, list[float]]] = {}
+    rot_ranges: dict[str, dict[str, list[float]]] = {}
     for r in results:
         sol = r.tracker_solution
         if sol is None:
@@ -115,6 +123,10 @@ def _tracker_stats(results: list[FrameResult]) -> tuple[dict[str, int], dict[str
             for axis, val in zip(("x", "y", "z"), pose.position):
                 rng[axis][0] = min(rng[axis][0], float(val))
                 rng[axis][1] = max(rng[axis][1], float(val))
+            rrng = rot_ranges.setdefault(key, {"rx": [1e9, -1e9], "ry": [1e9, -1e9], "rz": [1e9, -1e9]})
+            for axis, val in zip(("rx", "ry", "rz"), pose.rotation):
+                rrng[axis][0] = min(rrng[axis][0], float(val))
+                rrng[axis][1] = max(rrng[axis][1], float(val))
         if sol.head is not None:
             coverage["head_rotation"] = coverage.get("head_rotation", 0) + 1
             if sol.head_has_position:
@@ -123,7 +135,11 @@ def _tracker_stats(results: list[FrameResult]) -> tuple[dict[str, int], dict[str
         key: {axis: [round(v[0], 4), round(v[1], 4)] for axis, v in rng.items()}
         for key, rng in ranges.items()
     }
-    return coverage, rounded
+    rounded_rot = {
+        key: {axis: [round(v[0], 2), round(v[1], 2)] for axis, v in rng.items()}
+        for key, rng in rot_ranges.items()
+    }
+    return coverage, rounded, rounded_rot
 
 
 def _summarize(
@@ -135,6 +151,7 @@ def _summarize(
     face_info: dict,
     osc_info: dict,
     preview_path: str | None,
+    pose3d_info: dict | None = None,
 ) -> dict:
     n = len(results)
     mode_counts: dict[str, int] = {}
@@ -162,18 +179,20 @@ def _summarize(
         if r.body_geometry is not None:
             body_geometry = r.body_geometry
     last = results[-1] if results else None
-    tracker_coverage, tracker_ranges = _tracker_stats(results)
+    tracker_coverage, tracker_ranges, tracker_rotation_ranges = _tracker_stats(results)
     summary = {
         "frames": n,
         "elapsed_s": round(elapsed_s, 3),
         "fps": round(n / max(elapsed_s, 1e-9), 2),
         "camera": camera_info,
         "pose": pose_info,
+        "pose3d": pose3d_info or {"enabled": False},
         "face": face_info,
         "osc": osc_info,
         "tracker_modes": mode_counts,
         "tracker_coverage": tracker_coverage,
         "tracker_position_ranges": tracker_ranges,
+        "tracker_rotation_ranges": tracker_rotation_ranges,
         "pose_score_mean": round(float(np.mean(pose_scores)), 4) if pose_scores else None,
         "pose_detect_ratio": round(sum(1 for s in pose_scores if s > 0) / n, 4) if n else None,
         "face_detect_ratio": round(face_present / n, 4) if n else None,
@@ -189,7 +208,9 @@ def _summarize(
     return summary
 
 
-def _make_pipeline(args: argparse.Namespace, osc: OscClient | None, pose, face) -> MocapPipeline:
+def _make_pipeline(
+    args: argparse.Namespace, osc: OscClient | None, pose, face, pose3d=None
+) -> MocapPipeline:
     cfg = PipelineConfig(
         enable_trackers=not args.no_trackers,
         enable_face_blob=not args.no_face_blob,
@@ -203,7 +224,9 @@ def _make_pipeline(args: argparse.Namespace, osc: OscClient | None, pose, face) 
         smooth_alpha=args.smooth,
         body_calib_frames=args.body_calib,
     )
-    return MocapPipeline(pose_estimator=pose, face_estimator=face, osc=osc, config=cfg)
+    return MocapPipeline(
+        pose_estimator=pose, face_estimator=face, osc=osc, config=cfg, pose3d=pose3d
+    )
 
 
 def _run_capture(
@@ -293,8 +316,27 @@ def main(argv: list[str] | None = None) -> int:
 
     pose = None
     face = None
+    pose3d = None
     pose_info: dict = {"enabled": False}
     face_info: dict = {"enabled": False}
+    pose3d_info: dict = {"enabled": False}
+    if args.pose3d_model and not args.no_pose:
+        from .pose3d import InstantHMR
+
+        t0 = time.perf_counter()
+        pose3d = InstantHMR(
+            args.pose3d_model,
+            provider=args.pose3d_provider,
+            xclbin=args.pose3d_xclbin or args.xclbin,
+            cache_dir=args.pose3d_cache_dir or args.cache_dir,
+            cache_key=args.pose3d_cache_key,
+        )
+        pose3d_info = {
+            "enabled": True,
+            "model": str(Path(args.pose3d_model)),
+            "provider": args.pose3d_provider,
+            "load_s": round(time.perf_counter() - t0, 3),
+        }
 
     if args.pose_model and not args.no_pose:
         from xdna1_pose import PoseEstimator
@@ -341,7 +383,7 @@ def main(argv: list[str] | None = None) -> int:
     osc: OscClient | None = None
     if not args.dry_run:
         osc = OscClient(args.osc_host, args.osc_port)
-    pipeline = _make_pipeline(args, osc, pose, face)
+    pipeline = _make_pipeline(args, osc, pose, face, pose3d)
 
     # ---------------- offline image mode ----------------
     if args.image:
@@ -372,6 +414,7 @@ def main(argv: list[str] | None = None) -> int:
                 "sent_messages": result.sent_messages,
             },
             preview_path=preview_path,
+            pose3d_info=pose3d_info,
         )
         summary["image_shape"] = list(img.shape)
         print(json.dumps(summary, ensure_ascii=False, indent=2))
@@ -414,6 +457,7 @@ def main(argv: list[str] | None = None) -> int:
                 "sent_messages": sum(r.sent_messages for r in results),
             },
             preview_path=preview_path,
+            pose3d_info=pose3d_info,
         )
         summary["video_output"] = out_video_path
         print(json.dumps(summary, ensure_ascii=False, indent=2))
@@ -455,6 +499,7 @@ def main(argv: list[str] | None = None) -> int:
             "sent_messages": sum(r.sent_messages for r in results),
         },
         preview_path=preview_path,
+        pose3d_info=pose3d_info,
     )
     if out_video_path:
         summary["video_output"] = out_video_path
