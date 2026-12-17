@@ -23,6 +23,7 @@ import json
 import statistics
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import cv2
@@ -111,6 +112,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--frames", type=int, default=0, help="stop after N frames (0=until duration/Ctrl+C; video 0=all)")
     p.add_argument("--duration", type=float, default=0.0, help="stop after N wall seconds (0=until frames/Ctrl+C)")
     p.add_argument("--warmup", type=int, default=3)
+    p.add_argument(
+        "--overlap-npu",
+        action="store_true",
+        help="run next frame's NPU pose/face on a worker thread while CPU 3D runs on the current frame",
+    )
     p.add_argument("--out", help="write annotated preview image here")
     p.add_argument("--out-video", help="write an annotated video here (video/camera mode, mp4v)")
     return p
@@ -281,43 +287,95 @@ def _run_capture(
 
     t_start = time.perf_counter()
     fails = 0
-    try:
-        while True:
-            if args.frames and len(results) >= args.frames:
-                break
-            if args.duration and (time.perf_counter() - t_start) >= args.duration:
-                break
-            ok, frame = cap.read()
-            if not ok or frame is None:
-                if is_camera:
-                    fails += 1
-                    if fails > 10:
-                        print("error: camera read failed repeatedly", file=sys.stderr)
-                        break
-                    continue
-                break  # end of video file
-            fails = 0
-            res = pipeline.process_frame(frame)
-            results.append(res)
-            last_frame = frame
-            if writer is not None:
-                ann_frame = annotate_frame(frame, res)
-                if ann_frame.shape[1] != width or ann_frame.shape[0] != height:
-                    ann_frame = cv2.resize(ann_frame, (width, height))
-                writer.write(ann_frame)
-            if len(results) % 100 == 0:
-                print(
-                    f"frame={len(results)} mode={res.tracker_solution.mode if res.tracker_solution else 'none'} "
-                    f"total_ms={res.timings_ms.get('total', 0):.1f}",
-                    file=sys.stderr,
-                )
-    except KeyboardInterrupt:
-        pass
-    finally:
-        elapsed = time.perf_counter() - t_start
-        cap.release()
+
+    def _record(frame: np.ndarray, res: FrameResult) -> None:
+        nonlocal last_frame
+        results.append(res)
+        last_frame = frame
         if writer is not None:
-            writer.release()
+            ann_frame = annotate_frame(frame, res)
+            if ann_frame.shape[1] != width or ann_frame.shape[0] != height:
+                ann_frame = cv2.resize(ann_frame, (width, height))
+            writer.write(ann_frame)
+        if len(results) % 100 == 0:
+            print(
+                f"frame={len(results)} mode={res.tracker_solution.mode if res.tracker_solution else 'none'} "
+                f"total_ms={res.timings_ms.get('total', 0):.1f}",
+                file=sys.stderr,
+            )
+
+    if args.overlap_npu:
+        # Two-stage pipeline: worker thread runs next frame's NPU front-end
+        # (pose + face detect) while the main thread runs current frame's CPU
+        # 3D model/solver/OSC.  Frames stay ordered one-to-one.
+        executor = ThreadPoolExecutor(max_workers=1)
+        frames_read = 0
+
+        def _read_next() -> np.ndarray | None:
+            nonlocal fails, frames_read
+            while True:
+                if args.frames and frames_read >= args.frames:
+                    return None
+                if args.duration and (time.perf_counter() - t_start) >= args.duration:
+                    return None
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    if is_camera:
+                        fails += 1
+                        if fails > 10:
+                            print("error: camera read failed repeatedly", file=sys.stderr)
+                            return None
+                        continue
+                    return None
+                fails = 0
+                frames_read += 1
+                return frame
+
+        try:
+            cur_frame = _read_next()
+            future = executor.submit(pipeline.observe_frame, cur_frame) if cur_frame is not None else None
+            while cur_frame is not None:
+                assert future is not None
+                obs = future.result()
+                next_frame = _read_next()
+                future = executor.submit(pipeline.observe_frame, next_frame) if next_frame is not None else None
+                res = pipeline.process_frame(cur_frame, observation=obs)
+                _record(cur_frame, res)
+                cur_frame = next_frame
+        except KeyboardInterrupt:
+            pass
+        finally:
+            executor.shutdown(wait=True, cancel_futures=True)
+            elapsed = time.perf_counter() - t_start
+            cap.release()
+            if writer is not None:
+                writer.release()
+    else:
+        try:
+            while True:
+                if args.frames and len(results) >= args.frames:
+                    break
+                if args.duration and (time.perf_counter() - t_start) >= args.duration:
+                    break
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    if is_camera:
+                        fails += 1
+                        if fails > 10:
+                            print("error: camera read failed repeatedly", file=sys.stderr)
+                            break
+                        continue
+                    break  # end of video file
+                fails = 0
+                res = pipeline.process_frame(frame)
+                _record(frame, res)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            elapsed = time.perf_counter() - t_start
+            cap.release()
+            if writer is not None:
+                writer.release()
 
     preview_path = None
     if args.out and last_frame is not None:

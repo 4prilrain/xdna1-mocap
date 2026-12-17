@@ -21,7 +21,7 @@ from .trackers import (
     solve_trackers,
 )
 
-__all__ = ["PipelineConfig", "FrameResult", "MocapPipeline", "annotate_frame"]
+__all__ = ["PipelineConfig", "FrameObservation", "FrameResult", "MocapPipeline", "annotate_frame"]
 
 
 @dataclass
@@ -46,6 +46,17 @@ class PipelineConfig:
     subject_center_sigma: float = 0.22  # horizontal centrality prior (fraction of width)
     subject_min_bottom: float = 0.50  # prefer feet in the lower half (foreground subject)
     subject_hold_frames: int = 5  # reuse last subject box across short detector dropouts
+
+
+@dataclass
+class FrameObservation:
+    """NPU-stage outputs for one frame, computed ahead of the CPU 3D stage."""
+
+    detection: Any = None
+    pose_score: float = 0.0
+    face_result: Any = None
+    face_center_side: tuple[float, float, float] | None = None
+    timings_ms: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass
@@ -273,10 +284,16 @@ class MocapPipeline:
         return float(self._prev_yaw)
 
     # ------------------------------------------------------------------ main
-    def process_frame(self, frame_bgr: np.ndarray) -> FrameResult:
+    def observe_frame(self, frame_bgr: np.ndarray) -> FrameObservation:
+        """Run the front-end (NPU pose / face detect) for one frame.
+
+        This stage has no dependency on expression/calibration state, so a
+        worker thread can run frame N+1's NPU work while the main thread runs
+        frame N's CPU 3D model.  ``_select_subject`` tracking state is advanced
+        here in frame order; no other thread calls it.
+        """
         cfg = self.config
-        result = FrameResult(timestamp=time.time())
-        t_start = time.perf_counter()
+        obs = FrameObservation()
 
         # 1) Pose
         det = None
@@ -288,17 +305,37 @@ class MocapPipeline:
                     det = self._select_subject(dets, frame_bgr.shape)
                 else:
                     det = max(dets, key=lambda d: float(getattr(d, "score", 0.0)))
-                result.pose_score = float(getattr(det, "score", 0.0))
-        result.timings_ms["pose"] = (time.perf_counter() - t0) * 1000.0
-        result.detection = det
+                obs.pose_score = float(getattr(det, "score", 0.0))
+        obs.timings_ms["pose"] = (time.perf_counter() - t0) * 1000.0
+        obs.detection = det
 
-        # 2) Face
-        face_yaw: float | None = None
+        # 2) Face crop + inference
         t0 = time.perf_counter()
         if self.face is not None:
             cx, cy, side = self._face_roi(frame_bgr.shape, det)
-            result.face_center_side = (cx, cy, side)
-            face_res = self.face.detect(frame_bgr, center=(cx, cy), side=side)
+            obs.face_center_side = (cx, cy, side)
+            obs.face_result = self.face.detect(frame_bgr, center=(cx, cy), side=side)
+        obs.timings_ms["face"] = (time.perf_counter() - t0) * 1000.0
+        return obs
+
+    def process_frame(
+        self, frame_bgr: np.ndarray, observation: FrameObservation | None = None
+    ) -> FrameResult:
+        cfg = self.config
+        result = FrameResult(timestamp=time.time())
+        t_start = time.perf_counter()
+        obs = observation if observation is not None else self.observe_frame(frame_bgr)
+        det = obs.detection
+        result.detection = det
+        result.pose_score = obs.pose_score
+        result.timings_ms["pose"] = float(obs.timings_ms.get("pose", 0.0))
+        result.face_center_side = obs.face_center_side
+
+        # 1) Face expression/calibration (stateful, main thread only)
+        face_yaw: float | None = None
+        t0 = time.perf_counter()
+        if self.face is not None and obs.face_result is not None:
+            face_res = obs.face_result
             result.face_result = face_res
             if float(face_res.presence) >= cfg.face_presence_min:
                 pts = np.asarray(face_res.points_frame, dtype=np.float32)
@@ -326,7 +363,9 @@ class MocapPipeline:
                     result.face_payload_len = 102
             else:
                 result.reasons.append(f"face presence {float(face_res.presence):.1f} < {cfg.face_presence_min}")
-        result.timings_ms["face"] = (time.perf_counter() - t0) * 1000.0
+        result.timings_ms["face"] = float(obs.timings_ms.get("face", 0.0)) + (
+            time.perf_counter() - t0
+        ) * 1000.0
 
         # 3) Tracker solve
         t0 = time.perf_counter()

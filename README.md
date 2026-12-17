@@ -2,6 +2,8 @@
 
 面向 VRChat 的最小端到端动捕 / 面捕闭环：**AMD XDNA1 NPU 跑姿态 + CPU 跑 468 点面捕 → 骨架/表情 → 原生 VRChat OSC**。
 
+项目定位：**只补现有模型与 VRChat 协议之间的空白**（XDNA1 NPU-first 异构调度/回退、单目 3D→OSC tracker 工程层、可复现的 XDNA1 精度/延迟边界），不重做姿态/面捕模型、通用动捕软件或 VRCFaceTracking 表情体系；边界清单与路线图见 [docs/ROADMAP.md](docs/ROADMAP.md)。
+
 这个仓库补的是前三个仓库之间的“最后一公里”，而不是重复造模型或协议轮子：
 
 ```
@@ -20,7 +22,7 @@
 
 | 测试 | 结果 |
 |---|---|
-| 单元测试（合成关键点 + 真 UDP 回环，不需要模型/硬件） | **40/40 通过** |
+| 单元测试（合成关键点 + 真 UDP 回环，不需要模型/硬件） | **46/46 通过** |
 | 离线 `bus.jpg`，NPU pose，`--dry-run` | NPU 加载 1.46 s，warmup 13.2 ms，单帧总耗时 23.3 ms；最强目标 `full_body`，8 个身体 tracker + head 全部生成；`meters_per_pixel=0.003471` |
 | **实机摄像头 90 帧**（头肩近景，NPU pose + CPU FP32 面捕，20 帧中性校准） | 3.018 s，**29.82 fps**（受 30 fps 摄像头限制）；pose 100% 检出，face 70/90 帧（校准 20 帧跳过，检出帧 presence 均值 22.08）；中位耗时 pose 19.73 ms / face 5.90 ms / solve 0.07 ms / send 0.21 ms / 总计 25.98 ms |
 | 实机帧模式与输出 | 当前头肩构图 → `mode=head_only`（不伪造身体 tracker）；head yaw 校准后末帧 -4.95° |
@@ -28,6 +30,7 @@
 | 真实全身图（`bus.jpg`） | 8 个身体 tracker（hip/chest/feet/knees/elbows）+ head 生成，位置按盒高比例换算 |
 | **公开视频全身验证（2.5D）**（Wikimedia Commons 固定机位全身视频，1280×720@25fps，526 帧，`--body-calib 60 --smooth 1 --no-face`） | **34.13 fps** 吞吐（含解码与写标注视频）；pose 100% 检出、均值 0.9316；校准 60 帧后 **466 帧 `full_body`**，8 个身体 tracker 覆盖率 100%；hip Y 0.44–1.09 m（站立 ~1.0 m、深蹲 0.53 m），hip X 不再钉死为 0；详见 [docs/VIDEO_VERIFICATION.md](docs/VIDEO_VERIFICATION.md) |
 | **公开视频 3D 验证（Adowa 舞蹈，1920×1080@25fps，929 帧，`--pose3d-model ... --pose3d-provider cpu --smooth 0.6`）** | **13.85 fps**（67.07 s）；929/929 帧 `full_body_3d`，8 身体 tracker + head position/rotation 覆盖率 100%；含转身/背对（hip yaw 覆盖 −180°…+180°）与机位移动；pose 中位 18.3 ms、pose3d（InstantHMR CPU FP32）48.3 ms、total 68.5 ms；主角筛选修复后抽帧 16/16 均锁定舞者；详见 [docs/VIDEO_VERIFICATION.md](docs/VIDEO_VERIFICATION.md) |
+| **NPU/CPU 重叠调度（2026-12-18，`--overlap-npu`）** | 同一 Adowa 视频、同一 NPU pose + NPU FaceMesh + CPU InstantHMR 配置 120 帧 A/B：串行 **11.73 fps / 81.6 ms** → 重叠 **18.19 fps / 51.1 ms（1.55×）**；输出范围与表情逐项一致。全片 929 帧 **18.31 fps / 50.73 s**，**929/929 `full_body_3d`**；详见 [docs/data/npu_overlap_summary.json](docs/data/npu_overlap_summary.json) |
 | 公开视频 3D 失败样本（空手道远摄 640×480） | 人物框仅 43×108–70×169 px 时 InstantHMR `cam_trans` 发散（z 7.7–12.5 m、x ±3.5 m），**小目标不可用**；3D 模式需要人物像素高度足够（Adowa 有效样本约 500–700 px） |
 | 3D NPU 备选评估（2026-12） | InstantHMR 默认权重：静态 FP32 是 CPU fallback；默认 Quark XINT8 标准化 16 帧重测相对骨架 0.1289 m / 根平移差 0.903 m / `joints_cam` 绝对误差 0.931 m（早期 8 帧为 0.707 m），不可用；XINT8 NPU 编译 18+ 分钟无有效 xmodel。`instanthmr_medium-commercial`：CPU FP32 网络 34.3 ms + mhr-body 9.2 ms（顺序 50.2 ms），相对默认骨架误差 0.1274 m，但 XINT8 相对骨架 0.5746 m 不可用。RTMW3D-X：CPU FP32 128.1 ms/帧；5 个 XINT8 变体 body-17 2D 误差 76–117 crop px 不可用；补 `Clip` max 后 VitisAI 编译出 152.6 MB xmodel / 9 子图，但运行 DPU timeout 30 s。**3D NPU 仍未跑通**，完整数据见 [docs/EXPERIMENT_REPORT.md](docs/EXPERIMENT_REPORT.md) |
 | 实机摄像头全身 FBT | 尚未做（本机摄像头只有头肩构图；用户不方便后退到 2–2.5 m，改用公开视频验证） |
@@ -93,6 +96,10 @@ python -m xdna1_mocap `
 | `--pose3d-provider auto` | InstantHMR 无可用 NPU 路径 | 直接 CPU FP32 并写入 `fallback_reason`，不做无效编译 |
 
 背景与量化实测见 [docs/NPU_FIRST_POLICY.md](docs/NPU_FIRST_POLICY.md)、[docs/data/blazepose_npu_summary.json](docs/data/blazepose_npu_summary.json) 与 [docs/EXPERIMENT_REPORT.md](docs/EXPERIMENT_REPORT.md) §4.5.4。面捕追求更快/更准时仍建议 `--face-provider cpu` + 原版模型。
+
+### NPU/CPU 重叠调度（`--overlap-npu`）
+
+加 `--overlap-npu` 后，worker 线程为下一帧预取 NPU 前端（pose + face detect），主线程并行执行当前帧 CPU 3D（InstantHMR）、solver 与 OSC；帧序严格一一对应，不会跳帧或乱序。它只改变调度，不改变任何模型输出（实测 120 帧 tracker 位置/旋转范围与末帧表情逐项一致）。在 7840HS 上 Adowa 120 帧同配置从 11.73 fps 提升到 18.19 fps（1.55×）；想最大化 NPU 占比可同时指定 `--face-model ...\face_landmark_preluconv_xint8.onnx --face-provider npu`（face 推理在 worker 内被 CPU 3D 隐藏；求最低延迟仍可用 CPU 原版面捕）。
 - `--smooth 0.5`：EMA 系数，1.0 关闭平滑。
 - 按 Ctrl+C 结束；`--frames N` 或 `--duration 秒` 可限时跑。
 
@@ -186,7 +193,7 @@ $env:PYTHONPATH = "$root\xdna1-mocap\src;$root\xdna1-pose;$root\facemesh-xint8;$
 python -m unittest discover -s tests -v
 ```
 
-44 个测试覆盖：几何表情映射（中性、单眼闭合、睁大、张嘴、微笑/皱眉、抬眉/压眉）、head yaw、全身/半身门控与米制坐标换算、水平运动保留（固定画面中心原点）、固定几何覆盖、`BodyCalibrator`（p90 躯干标定、过滤残缺身体）、OSC tracker/head/face 消息发送、校准帧门控、身体校准门控、人脸丢失复位、EMA 平滑、真实 UDP 回环解码、CLI 的 NPU-first/CPU 自动回退；以及 3D 链路：InstantHMR 预处理/裁剪、面向相机的 identity 与脚底地面锚定、yaw 旋转与深度平移、foot lock 与抬脚释放、单帧翻转限速、根节点异常保持/重捕获、主角筛选与短时丢失保持、3D 流水线 OSC 输出与摘要统计。
+46 个测试覆盖：几何表情映射（中性、单眼闭合、睁大、张嘴、微笑/皱眉、抬眉/压眉）、head yaw、全身/半身门控与米制坐标换算、水平运动保留（固定画面中心原点）、固定几何覆盖、`BodyCalibrator`（p90 躯干标定、过滤残缺身体）、OSC tracker/head/face 消息发送、校准帧门控、身体校准门控、人脸丢失复位、EMA 平滑、真实 UDP 回环解码、CLI 的 NPU-first/CPU 自动回退、重叠调度 `observe_frame`/`process_frame` 等价性；以及 3D 链路：InstantHMR 预处理/裁剪、面向相机的 identity 与脚底地面锚定、yaw 旋转与深度平移、foot lock 与抬脚释放、单帧翻转限速、根节点异常保持/重捕获、主角筛选与短时丢失保持、3D 流水线 OSC 输出与摘要统计。
 
 ## 目录
 

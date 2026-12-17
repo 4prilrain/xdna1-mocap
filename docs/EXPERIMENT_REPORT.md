@@ -1,8 +1,8 @@
 # 面向 VRChat 的 XDNA1 异构动捕/面捕系统：系统设计、公开视频验证与 3D NPU 评估报告
 
-**版本**：v1.0（2026-12-17）  
-**对应仓库**：`xdna1-mocap`（commit `e1e0f17` 及本报告提交）  
-**配套文件**：`docs/VIDEO_VERIFICATION.md`（验证日志）、`docs/data/`（机器可读汇总数据）、`docs/figures/`（图表与绘图脚本）  
+**版本**：v1.1（2026-12-18）  
+**对应仓库**：`xdna1-mocap`（commit `bd4090d` + 本次重叠调度提交）  
+**配套文件**：`docs/ROADMAP.md`（定位/边界/路线图）、`docs/VIDEO_VERIFICATION.md`（验证日志）、`docs/data/`（机器可读汇总数据）、`docs/figures/`（图表与绘图脚本）  
 **关键词**：XDNA1；Ryzen AI；NPU；VRChat；全身动捕；面部捕捉；InstantHMR；RTMW3D；XINT8 量化
 
 ---
@@ -15,7 +15,7 @@
 
 1. **XDNA1 NPU 可稳定承担 2D CNN 姿态检测**：YOLOv8n-pose 纯推理 11.60 ms（随机输入，50 次均值），相对 CPU XINT8 42.51 ms 加速 3.66×；真实摄像头 100 帧连续测试端到端 29.8 fps（摄像头 30 fps 上限），100% 检出。
 2. **2.5D 固定机位方案可作为基线，但不满足 VRChat 转身/距离变化需求**：Kettlebell 视频 526 帧 34.13 fps，`full_body` 466 帧，标定后髋高随站立（≈1.0 m）到深蹲（0.53 m）合理变化；但 Z 恒为 0、身体旋转恒为 0，仅适用于固定机位。
-3. **3D 主线已可用，但 3D 推理在 CPU 上**：InstantHMR（CPU FP32）在 Adowa 929 帧（1080p，含转身、背对与手持机位变化）上 929/929 帧为 `full_body_3d`，13.85 fps；单帧中位耗时 pose 18.34 ms + solve 50.23 ms（其中 pose3d 48.26 ms）= total 68.51 ms。当前整链路为 **NPU 2D + CPU 3D + CPU 面捕**，VRChat 仍可使用 GPU。
+3. **3D 主线已可用，但 3D 推理在 CPU 上，且 NPU 前端可与 CPU 3D 重叠调度**：InstantHMR（CPU FP32）在 Adowa 929 帧（1080p，含转身、背对与手持机位变化）上 929/929 帧为 `full_body_3d`，串行 13.85 fps（单帧中位 pose 18.34 ms + solve 50.23 ms（其中 pose3d 48.26 ms）= total 68.51 ms）；加入 `--overlap-npu` 后 worker 线程预取下一帧 NPU pose/face，主线程并行跑当前帧 CPU 3D，同配置 120 帧 A/B 从 11.73 fps 提升到 **18.19 fps（1.55×）**，全片 929 帧为 **18.31 fps / 50.73 s**（输出范围与表情逐项一致）。当前整链路为 **NPU 2D + NPU 面捕（可选）+ CPU 3D**，VRChat 仍可使用 GPU；项目定位只补 NPU-first 调度、单目 3D→OSC 工程层与 XDNA1 失败边界，不重做模型或通用动捕软件（见 `docs/ROADMAP.md`）。
 4. **XDNA1 上的 3D NPU 路线未打通，且 BlazePose 纯 CNN 3D 同样失败**：默认 InstantHMR XINT8 相对骨架误差 0.1289 m、相机平移差 0.903 m、`joints_cam` 绝对误差 0.931 m，且旧版 XINT8 NPU 编译 18+ 分钟无有效 xmodel；medium-commercial XINT8 相对骨架误差 0.5746 m、平移差 2.809 m；RTMW3D-X XINT8 所有 5 种量化变体 body-17 的 2D 误差均在 76–117 crop px，NPU 编译虽在补齐 3 个 `Clip` 节点后成功生成 152.6 MB xmodel（9 个 IPU 子图），但运行在首个 DPU 子图 30 s 超时（`ERT_CMD_STATE_ERR`）。BlazePose GHUM full 的 NPU 兼容 per-tensor XINT8 达 50.70 px / 0.783 m，per-channel 权重在 NPU 上被拒绝或运行错误；仅 per-tensor 激活量化即造成 7.8–8.1 px / 0.16–0.22 m。FaceMesh 经 PReLU 重写后 NPU 可跑（6.51 px、13.81 ms）但仍比 CPU FP32（2.26 ms）慢约 6×；MiDaS-Small 深度 NPU 18.36 ms 可跑但未接 3D lifting。CLI 已统一支持 `auto` NPU-first 与异常自动回退 CPU。
 
 ---
@@ -30,10 +30,10 @@ VRChat 的全身追踪（FBT）与面部追踪（FT）通常依赖 SteamVR Track
 
 ### 1.2 主要贡献
 
-1. **可运行的 XDNA1 异构流水线**：YOLOv8n-pose XINT8 在 XDNA1 NPU 上运行，3D 由 InstantHMR CPU FP32 承担，面部由 Face Mesh CPU 承担；全部通过 VRChat OSC Tracker 协议输出。
+1. **可运行的 XDNA1 异构流水线**：YOLOv8n-pose XINT8 在 XDNA1 NPU 上运行，3D 由 InstantHMR CPU FP32 承担，面部由 Face Mesh CPU/NPU 承担；`observe_frame()` + `--overlap-npu` 将 NPU 前端与 CPU 3D 后端做两阶段重叠调度；全部通过 VRChat OSC Tracker 协议输出。
 2. **两个公开视频验证协议**：固定机位 2.5D 协议（Kettlebell，含尺度标定消融）与可转身/背对/机位变化的 3D 协议（Adowa，主验证；Karate Hean Sandan，远距离负样本）。
 3. **完整的 3D NPU 评估**：对 InstantHMR 默认权重、InstantHMR medium-commercial（v1.1）、RTMW3D-X 做了 CPU FP32、Quark XINT8、VitisAI EP 的精度-延迟-工具链评估，并记录可复现的失败模式（PReLU/Expand 切图、`Clip` 缺省 max、152 MB xmodel DPU timeout、SimCC logits 量化崩溃）。
-4. **可复现工程资产**：4 个公开 GitHub 仓库（`xdna1-pose`、`facemesh-xint8`、`vrc-osc-bridge`、`xdna1-mocap`），44 个单元测试，机器可读汇总数据与 5 张论文级图表；CLI 的 `--pose/face/pose3d-provider auto` 提供 NPU 优先、异常自动回退 CPU，并在摘要 JSON 记录实际 provider 与回退原因。
+4. **可复现工程资产**：4 个公开 GitHub 仓库（`xdna1-pose`、`facemesh-xint8`、`vrc-osc-bridge`、`xdna1-mocap`），46 个单元测试，机器可读汇总数据与 5 张论文级图表；CLI 的 `--pose/face/pose3d-provider auto` 提供 NPU 优先、异常自动回退 CPU，并在摘要 JSON 记录实际 provider 与回退原因；`docs/ROADMAP.md` 明确“只补空白、不重复造轮子”的项目边界。
 
 ---
 
@@ -473,6 +473,21 @@ $$
 3. 速度上没有收益：BlazePose full FP32 CPU（2.53 ms）比 NPU per-tensor XINT8（4.63 ms）更快。
 4. 因此 BlazePose 路线关闭；`--pose3d-provider auto/npu` 对 InstantHMR 直接回退 CPU FP32 并在结果 JSON 写入 `fallback_reason`，`--pose-provider auto` 与 `--face-provider auto` 提供 NPU 优先、异常自动回退 CPU 的统一封装（新增 `tests/test_cli_fallback.py`）。
 
+#### 4.5.5 NPU/CPU 两阶段重叠调度（2026-12-18）
+
+针对“VRChat 占 GPU、CPU 3D 是吞吐瓶颈（InstantHMR ≈48 ms）、而 NPU 前端（pose ≈12–22 ms、face ≈14 ms）在每帧内与 3D 串行等待”的问题，`MocapPipeline` 拆出 `observe_frame(frame)`（只含无状态依赖的 NPU pose + face detect）与 `process_frame(frame, observation=...)`（主线程做表情/校准 + CPU 3D + solver + OSC）。CLI 增加 `--overlap-npu`：单 worker 线程预取下一帧的 `observe_frame()`，主线程并行执行当前帧 CPU 部分，帧序严格一一对应；OpenCV 读帧仍在主线程，写入/标注发生在处理后。
+
+**表 4-13b 重叠调度受控 A/B（Adowa 前 120 帧；NPU pose + NPU FaceMesh preluconv + CPU InstantHMR；`--dry-run`）**
+
+| 配置 | 帧数 | 墙钟耗时 | 吞吐 | pose 中位 | face 中位 | pose3d 中位 | 主线程 total 中位 | tracker 模式 |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| 串行（默认） | 120 | 10.228 s | **11.73 fps** | 19.45 ms | 14.59 ms | 45.88 ms | 81.59 ms | `full_body_3d` 120/120 |
+| `--overlap-npu` | 120 | 6.596 s | **18.19 fps（1.55×）** | 21.76 ms | 15.32 ms | 49.12 ms | 51.15 ms | `full_body_3d` 120/120 |
+
+- 等价性校验：两次运行 `pose_score_mean` 均为 0.875，`tracker_position_ranges` / `tracker_rotation_ranges` 逐项相等，末帧表情键值差 >0.05 的项数为 0；证明重叠只改调度、不改模型输出（`tests/test_overlap.py` 另加单测固定该行为）。
+- 全片 929 帧 `--overlap-npu`：**50.734 s / 18.31 fps**，929/929 `full_body_3d`；主线程 total 中位 51.06 ms（pose3d 48.95 ms），pose 中位 21.97 ms、face 中位 15.30 ms 被并行隐藏。串行 929 帧基线为 13.85 fps / 68.51 ms。
+- 说明：`--overlap-npu` 模式下 `pose`/`face` 计时来自 worker 线程，`total` 为主线程阶段耗时，吞吐以墙钟 `fps` 为准；Adowa 为远景舞蹈，人脸检出率仅约 1%，但重叠机制与是否检出人脸无关。数据见 `docs/data/npu_overlap_summary.json`。
+
 ### 4.6 横向对比总表
 
 **表 4-14 已实测配置对比**
@@ -487,6 +502,7 @@ $$
 | NPU-first 自动回退封装 | NPU pose/face + CPU InstantHMR | 20 帧 Adowa `full_body_3d` 全通过；各 provider 摘要含 `fallback_reason` | 同现有 3D 求解器 | `--pose/face/pose3d-provider auto`；异常自动 CPU | **已接入 + 单测** |
 | 2.5D 基线（Kettlebell） | NPU 2D + CPU 2.5D | 34.13 fps（720p 含写视频）；pose 19.68 ms | Z=0，无旋转 | 466/526 full_body；标定后髋高 0.44–1.09 m | **固定机位基线** |
 | 3D 主线（Adowa，InstantHMR 默认） | NPU 2D + CPU InstantHMR FP32 | 13.85 fps（1080p 含写视频）；pose3d 48.26 ms，total 68.51 ms | 8 tracker + head 全 929 帧；yaw ±180° | 单目根 z 漂到 3.27 m；远距离小目标失效；权重 CC BY-NC | **当前主线** |
+| 3D 主线 + NPU/CPU 重叠调度（`--overlap-npu`） | NPU 2D + NPU FaceMesh（隐藏）+ CPU InstantHMR | 同配置 120 帧 A/B 11.73→**18.19 fps**（1.55×）；全片 929 帧 **18.31 fps** / 50.73 s | 同现有 3D 求解器 | 输出范围/表情与串行等价；`total` 中位 51.06 ms（pose3d 48.95 ms） | **已接入 + 单测** |
 | InstantHMR medium-commercial | CPU FP32 | 网络 34.3 ms + body 9.2 ms（顺序 50.2 ms；含预处理 52.4 ms） | 未接入 3D 求解器 | 相对默认骨架 0.1274 m；权重可商用（SAM License） | **商用 CPU 备选（未接入）** |
 | InstantHMR 默认 XINT8 | CPU XINT8 | 111.8 ± 2.0 ms（纯模型） | — | 相对骨架 0.1289 m；根平移差 0.903 m；绝对 joints_cam 0.931 m | **不可用** |
 | InstantHMR medium-commercial XINT8 | CPU XINT8 | 63.1 ± 1.3 ms（纯网络） | — | 相对骨架 0.5746 m；平移差 2.809 m | **不可用** |
@@ -496,8 +512,8 @@ $$
 
 ### 4.7 正确性与回归测试
 
-- `xdna1-mocap` 最终单测：**44/44 通过**（`python -m unittest discover -s tests`），覆盖 2.5D 标定、全身门控、3D 预处理、旋转/原点/脚锁、主角筛选、OSC 编码、NPU-first/CPU 回退等。
-- 公开视频结果由 CLI 直接产出：`docs/data/adowa_3d_v3.json`、`docs/data/kettlebell_cal_summary.json`、`docs/data/adowa_3d_trace.json`。
+- `xdna1-mocap` 最终单测：**46/46 通过**（`python -m unittest discover -s tests`），覆盖 2.5D 标定、全身门控、3D 预处理、旋转/原点/脚锁、主角筛选、OSC 编码、NPU-first/CPU 回退、重叠调度观察/处理等价性等。
+- 公开视频结果由 CLI 直接产出：`docs/data/adowa_3d_v3.json`、`docs/data/kettlebell_cal_summary.json`、`docs/data/adowa_3d_trace.json`、`docs/data/npu_overlap_summary.json`。
 
 ---
 
@@ -523,7 +539,7 @@ $$
 
 ### 5.3 VRChat 应用层含义
 
-- 当前已验证配置在 1080p 视频上 13.85 fps（约 72 ms/帧），离 30 fps（33.3 ms）还有约 2 倍差距；瓶颈在 CPU 3D（pose3d ≈48 ms）。若必须上 30 fps，方向是降低 3D 输入分辨率/跳帧插值/更轻模型，或继续探索可用的 NPU 3D 路径。
+- 当前已验证配置在 1080p 视频上串行 13.85 fps，开启 `--overlap-npu` 后 18.31 fps（约 54.6 ms/帧），离 30 fps（33.3 ms）仍有差距；瓶颈仍在 CPU 3D（pose3d ≈49 ms）。若必须上 30 fps，方向是降低 3D 输入分辨率/跳帧插值/更轻模型，或继续探索可用的 NPU 3D 路径；重叠调度已把 NPU 前端时间几乎完全隐藏，是当前不改模型前提下最直接的吞吐提升。
 - 由于 3D 推理在 CPU、2D 在 NPU、面捕默认在 CPU，**GPU 完全留给 VRChat**，满足最初“不争 GPU”的核心诉求；代价是 CPU 单核/多核负载增加，长时间 30 fps 运行的温升与降频尚未系统测试。CLI 已实现 NPU-first 自动回退（`--pose/face/pose3d-provider auto`），在结果 JSON 中记录 `requested_provider`、实际 `provider` 与 `fallback_reason`，NPU 异常时自动退 CPU 而不中断 VRChat 输出；详细策略见 `docs/NPU_FIRST_POLICY.md`。
 - 3D 模式对人物像素高度有要求（本测试有效约 443–1002 px；远距离 43–169 px 小框失效），VRChat 常见 1.5–3 m 机位下应保证人物占画面高度足够，并优先使用固定/少动镜头。
 - 膝/肘旋转占位、脚部旋转有限、跳跃无法捕捉、单目根深度漂移是当前影响 VRChat 观感的主要问题，需要在后续迭代中补齐。
@@ -536,7 +552,7 @@ $$
 2. **模型对比中的预处理差异**：默认 InstantHMR（224，CLIFF 归一化公式）与 medium-commercial（288，v1.1 1.44× 裁剪 + 焦距 CLIFF）使用各自官方预处理；两者的 0.1274 m 差异包含网络结构、分辨率和预处理差异，不能全部归因于模型容量。
 3. **单视频/单受试者**：Adowa 为单个儿童舞者，Kettlebell 为单个成人；光照、服装、肤色、体型、机位距离与成年用户全身场景均未覆盖。量化校准集（48 帧）全部来自 Adowa，存在域偏差。
 4. **计时方差**：CPU 计时受频率/后台负载影响；同一模型在不同会话记录到约 10%–50% 波动（如默认 InstantHMR FP32 在 48–57 ms，旧 XINT8 111.8 vs 早期 115.8–210 ms）。本文以空闲状态 3×20 次测试为主，但仍非严格实时系统基准；未报告多日/热稳定后的均值和置信区间。
-5. **端到端吞吐包含写视频**：Adowa 13.85 fps 包含写标注 mp4 的开销；实时模式（不写视频/只发 OSC）可能更高，但尚未在全片实测；摄像头 29.8 fps 受限于 30 fps 摄像头。
+5. **端到端吞吐统计包含不同模式**：串行 Adowa 13.85 fps 包含写标注 mp4 的开销；`--overlap-npu` 的 18.31 fps 为 `--dry-run` 不写视频的全片实测；两者都未在 VRChat 同时运行的负载下测量，也未测长时间热稳定后的降频。摄像头 29.8 fps 受限于 30 fps 摄像头。重叠调度使用单 worker 线程，若未来加入第二个 NPU 模型或写视频任务，需重新评估线程竞争。
 6. **3D NPU 失败原因部分未闭环**：RTMW3D-X DPU timeout 的具体硬件/编译器根因未定位（可能是超大 xmodel/子图、不支持的算子切分或内存问题）；InstantHMR XINT8 NPU 编译未完成；未测试其他版本 VitisAI/Quark、其他 xclbin 或分割部署。
 7. **VRChat 客户端未实机验证**：OSC 包格式与发送逻辑有单测和 UDP 收包记录，但未接入真实 VRChat Avatar 校准 tracker 偏移、全身 IK 表现和表情观感；面捕仅 16 键几何映射，不覆盖完整 Unified Expressions/ARKit 52 键。
 8. **许可风险**：默认 InstantHMR 权重 CC BY-NC 4.0 仅限非商用；medium-commercial 权重 SAM License 需逐条核对；RTMW3D-X 上游权重许可未做专项法律审计；视频为 CC BY-SA 4.0，衍生数据/图片分发需署名并相同方式共享。
@@ -564,6 +580,8 @@ GitHub：`https://github.com/4prilrain/<repo>`。
 - `docs/data/instanthmr_summary.json`：InstantHMR 系列 16 帧量化精度与延迟汇总（便于核对正文表格）。
 - `docs/data/rtmw3d_quant_summary.json`：RTMW3D-X 各量化变体汇总。
 - `docs/data/blazepose_npu_summary.json`：BlazePose GHUM full 量化各方案（per-tensor/per-channel/权重裁剪/残差拆分/分组拆分）16 帧误差、延迟与产物尺寸汇总。
+- `docs/data/npu_overlap_summary.json`：NPU pose/CPU 3D 重叠调度 120 帧受控 A/B 与全片 929 帧数据（含等价性校验）。
+- `docs/ROADMAP.md`：项目定位（只补空白，不重复造轮子）、非目标、三个空白与下一步优先级。
 - `docs/NPU_FIRST_POLICY.md`：NPU-first 组件分工、自动回退规则、BlazePose/FaceMesh/MiDaS 负结果与 CLI 验证记录。
 - `docs/figures/`：`fig1_pipeline.png`、`fig2_latency.png`、`fig3_quant_accuracy.png`、`fig4_adowa_trace.png`、`fig5_kettlebell_scale.png` 及 `generate_figures.py`（README 说明数据来源）。
 
@@ -587,6 +605,21 @@ python -m xdna1_mocap `
   --pose3d-model D:\RyzenAI-Test\ref\models3d\instanthmr_fp32_static.onnx --pose3d-provider cpu `
   --no-face --no-face-blob --dry-run --smooth 0.6 --frames 0 `
   --out D:\RyzenAI-Test\live\adowa_3d_v3.json
+```
+
+**3D + NPU/CPU 重叠调度（`--overlap-npu`，2026-12-18 实测 18.31 fps）**
+
+```powershell
+python -m xdna1_mocap `
+  --video D:\RyzenAI-Test\ref\videos\adowa_dance_01.webm `
+  --pose-model D:\RyzenAI-Test\models_ignite\yolov8n-pose\yolov8n-pose_cut_xint8.onnx `
+  --pose-provider npu --xclbin D:\RyzenAI-Test\xclbins\phoenix\4x4_genuine.xclbin `
+  --cache-dir D:\RyzenAI-Test\cache_pose --pose-cache-key xdna1_pose_v1 `
+  --face-model D:\RyzenAI-Test\models_face\face_landmark_preluconv_xint8.onnx `
+  --face-provider npu --face-cache-dir D:\RyzenAI-Test\cache_face `
+  --pose3d-model D:\RyzenAI-Test\ref\models3d\instanthmr_fp32_static.onnx --pose3d-provider auto `
+  --pose3d-cache-dir D:\RyzenAI-Test\cache_face --pose3d-cache-key xdna1_instanthmr_v1 `
+  --overlap-npu --dry-run --frames 0
 ```
 
 **2.5D 公开视频（Kettlebell）**
@@ -614,7 +647,7 @@ python -m unittest discover -s <repo>\xdna1-mocap\tests
 
 ## 8. 结论与后续工作
 
-**当前已验证可用配置**：YOLOv8n-pose（XDNA1 NPU，11.6 ms）→ 2D 姿态；InstantHMR 默认静态 FP32（CPU，约 48–57 ms）→ 3D 70 点 MHR → Pose3DSolver（8 tracker + head）；MediaPipe Face Mesh（CPU FP32 2.26 ms / XINT8 4.69 ms）→ 16 个 Unified Expressions 参数；`vrc-osc-bridge` 输出 VRChat OSC。GPU 留给 VRChat。
+**当前已验证可用配置**：YOLOv8n-pose（XDNA1 NPU，11.6 ms）→ 2D 姿态；InstantHMR 默认静态 FP32（CPU，约 48–57 ms）→ 3D 70 点 MHR → Pose3DSolver（8 tracker + head）；MediaPipe Face Mesh（CPU FP32 2.26 ms / XINT8 4.69 ms，或 preluconv NPU 13.81 ms 作为 NPU 负载）→ 16 个 Unified Expressions 参数；`vrc-osc-bridge` 输出 VRChat OSC。GPU 留给 VRChat。开启 `--overlap-npu` 后 NPU 前端与 CPU 3D 两阶段流水线重叠，Adowa 全片 929 帧从串行 13.85 fps 提升至 18.31 fps（120 帧受控 A/B 1.55×），输出与串行一致。项目只补 NPU-first 调度层、单目 3D→OSC 工程层和 XDNA1 失败边界，不重复已有模型/动捕软件/面捕体系。
 
 **XDNA1 3D NPU 探索结论**：当前工具链（onnxruntime-vitisai 1.30.0 + voe 1.9.0 + Quark 0.11 + 4×4 overlay）下，InstantHMR 默认权重、InstantHMR medium-commercial、RTMW3D-X 三模型均未建立可用 3D NPU 路径；其中 RTMW3D-X 已推进到“补 Clip 后编译成功但运行 DPU timeout”，是后续若继续攻 NPU 3D 的最小复现案例。
 

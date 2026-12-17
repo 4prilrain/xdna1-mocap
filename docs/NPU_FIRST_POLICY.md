@@ -39,6 +39,15 @@ python -m xdna1_mocap --camera 0 `
 
 如遇 NPU 子图/驱动异常，可改用 CPU 面捕（精度更高、耗时更低）：把 `--face-model` 换成 `face_landmark_barracuda.onnx`，`--face-provider cpu`。
 
+## 2.5 NPU/CPU 重叠调度（`--overlap-npu`）
+
+在“尽量把负载放 NPU、GPU 留给 VRChat”的前提下，当前 3D 不可 NPU 化，但 NPU 前端（YOLOv8n-pose、preluconv FaceMesh）与 CPU 3D（InstantHMR）可以并行：
+
+- `MocapPipeline.observe_frame(frame)` 只做 NPU 前端（pose + face detect），不依赖表情/校准状态；`process_frame(frame, observation=obs)` 在主线程完成表情/校准 + CPU 3D + solver + OSC。
+- CLI `--overlap-npu` 用单 worker 线程预取下一帧 `observe_frame`，主线程同时处理当前帧 CPU 部分，帧序一一对应。读帧与标注/写视频仍在主线程。
+- 实测（Adowa 120 帧，同配置 NPU pose + NPU preluconv FaceMesh + CPU InstantHMR）：串行 11.73 fps → 重叠 **18.19 fps（1.55×）**；全片 929 帧 18.31 fps、929/929 `full_body_3d`；tracker 范围与末帧表情与串行逐项一致。数据见 `docs/data/npu_overlap_summary.json`，报告 §4.5.5。
+- 建议：VRChat 实时运行时默认开启 `--overlap-npu`；面捕若追求单帧最低延迟可用 CPU 原版（2.26 ms），若追求 NPU 占比/统一 NPU-first 策略可用 preluconv NPU（其耗时被 CPU 3D 隐藏）。
+
 ## 3. 为什么 BlazePose 也走不通（XDNA1 量化实测）
 
 模型：MediaPipe BlazePose GHUM full `pose_landmarks_detector_full.onnx`（Apache-2.0，输入 `[1,256,256,3]` NHWC RGB `[0,1]`；输出 33 点 2D + 33 点 hip-centred 米制 world landmarks）。16 帧 Adowa 评估，全部与同一模型 FP32 CPU 输出比较（详见 `docs/data/blazepose_npu_summary.json`）：
@@ -76,8 +85,9 @@ python -m xdna1_mocap --camera 0 `
 ## 5. 验证
 
 - `tests/test_cli_fallback.py`：覆盖 CPU 请求不触碰 NPU、NPU 成功无回退、`auto`/显式 `npu` 异常时回退 CPU 并返回原因。
+- `tests/test_overlap.py`：覆盖 `observe_frame` 只调用一次前端、`process_frame(observation=...)` 不重复调用 pose/face，以及与串行路径 tracker 模式/表情/发送消息数一致。
 - 实机一次性验证（`--image` 单帧 dry-run）：
   - `--pose-provider auto` 无 `--xclbin` → `provider: cpu` + `fallback_reason: FileNotFoundError...`；带 xclbin/cache → `provider: npu`、`fallback_reason: null`、warmup 12.73 ms。
   - `--face-provider auto` + 原版模型 → `provider: cpu` + `fallback_reason: face model is not NPU-compatible...`；+ preluconv 模型 → `provider: npu`、`fallback_reason: null`、warmup 14.09 ms。
   - `--pose3d-provider auto` → `provider: cpu` + `fallback_reason: InstantHMR has no validated NPU path...`，20 帧 Adowa 全部 `full_body_3d`。
-- 回归：`python -m unittest discover -s tests` → 44/44 通过。
+- 回归：`python -m unittest discover -s tests` → 46/46 通过。

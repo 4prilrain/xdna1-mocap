@@ -1,0 +1,53 @@
+{
+  "date": "2026-12-18",
+  "hardware": "Ryzen 7 7840HS / XDNA1 4x4 Phoenix / Windows 11 build 26200",
+  "video": "adowa_dance_01.webm (1920x1080@25fps, 929 frames, CC BY-SA 4.0, Quami43)",
+  "config": {
+    "pose": "YOLOv8n-pose head-cut XINT8 on NPU (xdna1_pose_v1)",
+    "face": "FaceMesh preluconv XINT8 on NPU (facemesh_preluconv_v1)",
+    "pose3d": "InstantHMR FP32 static on CPU (auto request -> documented fallback)",
+    "osc": "dry-run (no UDP socket)",
+    "warmup": 3
+  },
+  "controlled_ab_120_frames": {
+    "serial": {
+      "frames": 120,
+      "elapsed_s": 10.228,
+      "fps": 11.73,
+      "tracker_modes": {"full_body_3d": 120},
+      "timings_ms_median": {"face": 14.589, "pose": 19.45, "pose3d": 45.884, "solve": 47.636, "send": 0.0, "total": 81.593}
+    },
+    "overlap_npu": {
+      "frames": 120,
+      "elapsed_s": 6.596,
+      "fps": 18.19,
+      "tracker_modes": {"full_body_3d": 120},
+      "timings_ms_median": {"face": 15.317, "pose": 21.762, "pose3d": 49.121, "solve": 51.133, "send": 0.0, "total": 51.149}
+    },
+    "speedup_fps": 1.55,
+    "equivalence_check": {
+      "pose_score_mean": [0.875, 0.875],
+      "face_presence_mean": [-1.379, -1.379],
+      "tracker_position_ranges_equal": true,
+      "tracker_rotation_ranges_equal": true,
+      "last_expressions_keys_with_abs_diff_gt_0.05": 0
+    }
+  },
+  "full_video_929_frames_overlap_npu": {
+    "frames": 929,
+    "elapsed_s": 50.734,
+    "fps": 18.31,
+    "tracker_modes": {"full_body_3d": 929},
+    "timings_ms_median": {"face": 15.301, "pose": 21.971, "pose3d": 48.948, "solve": 51.028, "send": 0.0, "total": 51.057},
+    "pose_provider": "npu",
+    "face_provider": "npu",
+    "pose3d_provider": "cpu",
+    "pose_detect_ratio": 1.0,
+    "face_detect_ratio": 0.0108
+  },
+  "notes": [
+    "Serial baseline for the 929-frame run was 13.85 fps / 68.51 ms total in the earlier Experiment Report; the controlled 120-frame A/B above isolates the overlap scheduling effect with identical providers.",
+    "In --overlap-npu mode, 'pose'/'face' timings are measured on the worker thread while main-thread 'total' covers face expression/calibration + CPU 3D + solver + OSC; wall-clock throughput is authoritative.",
+    "Adowa is a wide dance shot, so face presence/detection is low (~1%); the overlap mechanism is independent of face presence."
+  ]
+}
