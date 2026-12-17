@@ -152,4 +152,27 @@ python -m xdna1_mocap `
 | Quark 默认 XINT8（`instanthmr_fp32_static_xint8.onnx`，42.18 MB，1794 Dequantize / 1058 Quantize / 317 Conv） | CPU 精度对比 8 帧：`joints_cam` 平均误差 **0.707 m**（p95 1.09，max 1.18）、`joints_2d` 约 12.6 px、shape maxdiff 0.60；CPU 延迟 FP32 115.8 ms → XINT8 210.1 ms（更慢）。精度不可用 |
 | XINT8 → VitisAI NPU 编译（`test_instanthmr_xint8_npu.py`） | 运行 18+ 分钟未产出有效结果，缓存仅 4×4 xclbin 与 0 字节 `compiled.*.xmodel`，随后设备离线进程消失；无 NPU 延迟/精度数据，**不能宣称 XINT8 在 XDNA1 上跑通** |
 
-结论：当前 XDNA1（10 TOPS INT8，4×4 Phoenix）上 InstantHMR 路线未建立可用 NPU 方案；3D 模式暂时走 CPU FP32（约 48 ms/帧）。后续可评估更小/更适合 NPU 的 3D lifter（如 RTMW3D-x，未下载验证）或换用 Apache-2.0 的 `instanthmr_medium_commercial`（精度更低）再试量化。
+结论：当前 XDNA1（10 TOPS INT8，4×4 Phoenix）上 InstantHMR 默认权重路线未建立可用 NPU 方案；3D 模式暂时走 CPU FP32（约 48 ms/帧）。
+
+## 8. 备选 3D 模型实测（InstantHMR medium-commercial / RTMW3D-X）
+
+### 8.1 InstantHMR medium-commercial（v1.1，可商用权重）
+
+- 来源：Hugging Face `momolesang/InstantHMR`：`instanthmr-medium-commercial.onnx`（129,345,069 B，输入 `image [1,3,288,288]` + `cliff_cond [1,3]`，输出 `mhr_params [1,204]`、`shape_params [1,45]`、`cam_trans [1,3]`、`joints_2d [1,70,2]`）和 `mhr-body.onnx`（12,676,712 B，由 mhr_params/shape_params 输出 `joints_3d [1,70,3]` 与 18,439 顶点）。官方代码为 Apache-2.0，权重为 SAM License（非 CC BY-NC，可商用；Paper/README 标称 PA-MPJPE 72.2 mm，低于默认权重 48.8 mm）。
+- CPU FP32（Adowa 16 帧）：新网络 36.52 ms + mhr-body 8.91 ms ≈ **45.4 ms/帧**（旧默认 InstantHMR 50.76 ms）；相对骨架平均误差 **0.1274 m**（单帧 0.0425–0.1984 m，单关节最大 0.467 m），`cam_trans` 平均差 1.044 m（绝对尺度约定不同）。
+- Quark 默认 XINT8（48 帧标定，210.3 s，33,398,890 B）：`joints_3d` 相对骨架平均误差 **0.5746 m**（0.488–0.691 m），`cam_trans` 差 2.809 m，`joints_2d` 0.28 px，`mhr_params` 最大 4.606、`shape_params` 最大 3.585；CPU 延迟 FP32 34.5 ms → XINT8 54.1 ms（更慢）。精度不可用，因此未继续做 NPU 编译。
+- 结论：可作为**商用场景的 CPU FP32 备选**（尚未接入 `xdna1_mocap`；接入需支持 288 输入、mhr-body 两步推理和不同尺度约定），但同样无法解决 NPU 3D 问题。
+
+### 8.2 RTMW3D-X（133 点 whole-body 3D）
+
+- 来源：Hugging Face `Soykaf/RTMW3D-x`：`rtmw3d-x_8xb64_cocktail14-384x288-b0a0eab7_20240626.onnx`（369,330,857 B，550 nodes，140 Conv / 9 MatMul）。输入 `input [1,3,384,288]`；输出 SimCC logits `output [1,133,576]`（x）、`1554 [1,133,768]`（y）、`1556 [1,133,576]`（z）。按 rtmlib-ts 语义：bbox padding 1.25、保持宽高比 letterbox 到 288×384、ImageNet RGB 归一化；`x=argmax/576*scaleW-scaleW/2+cx`，`y=argmax/768*scaleH-scaleH/2+cy`，`z=argmax/576*2.1744869-2.1744869/2`（root-relative 米，无相机平移）。
+- CPU FP32（Adowa 16 帧）：单帧 warm **约 123 ms**（121–138 ms）；z 范围约 ±0.2 m，按儿童身高 1.15 m 估算脊柱中位长 0.43 m，肩/髋 3D 线在正/背面帧方向翻转合理；但无整体 camera translation，x/y 为像素，要落到米制 play-space 需自行用框高/人物身高估 mpp 和相机深度，速度也明显慢于 InstantHMR 整链路。
+- FP32 直送 VitisAI EP：加载 28.7 s，缓存仅 `4x4_genuine.xclbin` + `context.json`（无 xmodel）；首跑 129.2 ms、warm 121.6 ms、CPU 122.4 ms，三输出 maxdiff=0 → 实际 **CPU fallback**。
+- Quark 默认 XINT8（48 帧标定，481.7 s，93,378,186 B）：CPU 212.0 ms；16 帧对比 FP32：body17 2D MAE **x 81.7 / y 116.6 crop px**、z 0.1026 m（p95 0.253），score 均值 0.683 → 0.115；输出 logits 相关系数 x 0.47 / y 0.21 / z 0.88，argmax 大量跳变，精度不可用。追加变体均无效：MinMax 标定 x 138.6 / y 153.4、per-channel 132.2 / 189.0、仅量化 Conv 118.7 / 125.2、排除全部 MatMul 132.7 / 189.5（单位 crop px，均按 288×384 裁剪坐标）。
+- XINT8 → VitisAI NPU：Quark 生成图中 3 个 `Clip` 节点缺省 max 输入（`/mlp/...`、`/mlp2/...`、`/gau/ln/...`），XIR 报 `not support clip min&max default value` 并取消转换；手工给三者补显式 `max=1e30` 后编译成功（加载 164.8 s），生成 **152,649,513 B xmodel**、9 个 IPU 子图；但首次运行在 `subgraph_(/Concat_1_output_0_vaip_1659)` **DPU timeout 30 s（ERT_CMD_STATE_ERR）**，随机输入重试复现，未得到可用 NPU 推理。
+- 结论：RTMW3D-X 在本机 XDNA1（4×4）上量化精度与 DPU 运行均未通过，CPU FP32 也慢于 InstantHMR；暂不接入 `xdna1_mocap`。
+
+## 9. 本轮 3D 路线结论
+
+- 当前可用主线保持：**NPU 跑 YOLOv8n-pose（2D，约 18 ms）+ CPU FP32 InstantHMR（3D，约 48 ms）+ CPU FP32 面捕（约 6 ms）**，Adowa 929 帧 13.85 fps。
+- XDNA1 上的 3D NPU 需要另找对 INT8 不敏感的小模型，或拆分网络保留 SimCC/attention 高精度并避免超大 DPU 子图；当前评估的两个备选（InstantHMR medium-commercial、RTMW3D-X）均未达切换标准。
