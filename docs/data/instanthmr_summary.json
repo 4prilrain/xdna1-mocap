@@ -1,0 +1,140 @@
+{
+  "old_fp_vs_old_xint8": {
+    "protocol": "16 Adowa frames; repo preprocess 224; old static FP32 vs old Quark XINT8",
+    "rel_mean_center_mae_m": 0.1289042104035616,
+    "rel_mean_center_frame_range_m": [
+      0.06032441556453705,
+      0.18473605811595917
+    ],
+    "rel_hip_center_mae_m": 0.16081439796835184,
+    "joints_cam_abs_mae_m": 0.9310504198074341,
+    "joints_cam_abs_p95_m": 1.6141284704208374,
+    "joints_cam_abs_max_m": 1.9338985681533813,
+    "joints2d_abs_diff_norm_mean": 0.08384049823507667,
+    "cam_trans_diff_m": 0.9031452145427465,
+    "mhr_params_max_abs_diff": 1.895340919494629,
+    "shape_params_max_abs_diff": 0.6837766170501709,
+    "bench_old_fp32_pure": {
+      "median_ms": 56.50245000015275,
+      "mean_ms": 56.687963333448955,
+      "std_ms": 0.9718836542508501,
+      "rep_medians_ms": [
+        56.624200000442215,
+        56.76659999971889,
+        56.123500000467175
+      ]
+    },
+    "bench_old_xint8_pure": {
+      "median_ms": 111.79124999944179,
+      "mean_ms": 111.42184666662918,
+      "std_ms": 1.968745400990767,
+      "rep_medians_ms": [
+        111.04774999967049,
+        112.19295000046259,
+        111.85930000010558
+      ]
+    },
+    "bench_old_fp32_with_prep": {
+      "median_ms": 58.51124999935564,
+      "mean_ms": 58.30462000000504,
+      "std_ms": 0.9898872762841593,
+      "rep_medians_ms": [
+        58.33430000075168,
+        58.21849999938422,
+        58.897100000649516
+      ]
+    }
+  },
+  "old_fp_vs_mc_fp32": {
+    "protocol": "16 Adowa frames; official v1.1 prep (bbox 1.2x + square 1.2x, focal cliff) for both",
+    "rel_mean_center_mae_m": 0.12740352493710816,
+    "rel_mean_center_frame_range_m": [
+      0.04245135560631752,
+      0.19843067228794098
+    ],
+    "per_joint_max_m": 0.4670497477054596,
+    "cam_trans_diff_m": 1.043870521709323,
+    "bench_old_fp32_224_pure": {
+      "median_ms": 57.40289999994275,
+      "mean_ms": 57.84379833345762,
+      "std_ms": 1.2305541664810844,
+      "rep_medians_ms": [
+        57.204799999453826,
+        57.15799999961746,
+        58.89690000003611
+      ]
+    },
+    "bench_mc_fp32_288_net_pure": {
+      "median_ms": 34.269700000550074,
+      "mean_ms": 34.25935000001724,
+      "std_ms": 0.6729997422440603,
+      "rep_medians_ms": [
+        34.57130000060715,
+        34.02569999980187,
+        34.2317999993611
+      ]
+    },
+    "bench_mhr_body_pure": {
+      "median_ms": 9.17604999995092,
+      "mean_ms": 9.058564999910837,
+      "std_ms": 0.7247836054388955,
+      "rep_medians_ms": [
+        9.354199999506818,
+        9.1045999997732,
+        8.822249998956977
+      ]
+    },
+    "bench_mc_fp32_net_plus_body_pure": {
+      "median_ms": 50.21690000103263,
+      "mean_ms": 51.49443666668958,
+      "std_ms": 5.5967282889823045,
+      "rep_medians_ms": [
+        49.892249999174965,
+        49.23899999994319,
+        51.18629999924451
+      ]
+    },
+    "bench_mc_fp32_end_to_end_with_prep": {
+      "median_ms": 52.41389999991952,
+      "mean_ms": 52.40613000005396,
+      "std_ms": 2.5510522777813183,
+      "rep_medians_ms": [
+        52.75805000019318,
+        52.602849999857426,
+        52.31800000001385
+      ]
+    }
+  },
+  "mc_fp32_vs_mc_xint8": {
+    "protocol": "16 Adowa frames; v1.1 prep 288; mc FP32 network + mhr-body vs mc Quark XINT8 network + mhr-body",
+    "rel_mean_center_mae_m": 0.5746065974235535,
+    "rel_mean_center_frame_range_m": [
+      0.4881998896598816,
+      0.690820574760437
+    ],
+    "cam_trans_diff_m": 2.809079796075821,
+    "joints2d_abs_diff_px_mean": 0.27617346681654453,
+    "mhr_params_max_abs_diff": 4.605587959289551,
+    "shape_params_max_abs_diff": 3.5851340293884277,
+    "bench_mc_fp32_288_net_pure": {
+      "median_ms": 34.589050001159194,
+      "mean_ms": 34.679530000145554,
+      "std_ms": 1.0811731892889802,
+      "rep_medians_ms": [
+        35.07969999918714,
+        34.237400001075,
+        34.33924999990268
+      ]
+    },
+    "bench_mc_xint8_288_net_pure": {
+      "median_ms": 63.14425000073243,
+      "mean_ms": 63.350701666725705,
+      "std_ms": 1.3275453460609934,
+      "rep_medians_ms": [
+        63.8515999989977,
+        62.64719999944646,
+        63.2678499996473
+      ]
+    }
+  }
+}

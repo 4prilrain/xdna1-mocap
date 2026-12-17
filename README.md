@@ -29,7 +29,7 @@
 | **公开视频全身验证（2.5D）**（Wikimedia Commons 固定机位全身视频，1280×720@25fps，526 帧，`--body-calib 60 --smooth 1 --no-face`） | **34.13 fps** 吞吐（含解码与写标注视频）；pose 100% 检出、均值 0.9316；校准 60 帧后 **466 帧 `full_body`**，8 个身体 tracker 覆盖率 100%；hip Y 0.44–1.09 m（站立 ~1.0 m、深蹲 0.53 m），hip X 不再钉死为 0；详见 [docs/VIDEO_VERIFICATION.md](docs/VIDEO_VERIFICATION.md) |
 | **公开视频 3D 验证（Adowa 舞蹈，1920×1080@25fps，929 帧，`--pose3d-model ... --pose3d-provider cpu --smooth 0.6`）** | **13.85 fps**（67.07 s）；929/929 帧 `full_body_3d`，8 身体 tracker + head position/rotation 覆盖率 100%；含转身/背对（hip yaw 覆盖 −180°…+180°）与机位移动；pose 中位 18.3 ms、pose3d（InstantHMR CPU FP32）48.3 ms、total 68.5 ms；主角筛选修复后抽帧 16/16 均锁定舞者；详见 [docs/VIDEO_VERIFICATION.md](docs/VIDEO_VERIFICATION.md) |
 | 公开视频 3D 失败样本（空手道远摄 640×480） | 人物框仅 43×108–70×169 px 时 InstantHMR `cam_trans` 发散（z 7.7–12.5 m、x ±3.5 m），**小目标不可用**；3D 模式需要人物像素高度足够（Adowa 有效样本约 500–700 px） |
-| 3D NPU 备选评估（2026-12） | InstantHMR 默认权重：静态 FP32 是 CPU fallback；默认 Quark XINT8 误差 **0.707 m** 不可用且 XINT8 NPU 编译 18+ 分钟无有效 xmodel。`instanthmr_medium-commercial`：CPU FP32 45.4 ms/帧，相对默认骨架误差 0.1274 m，但 XINT8 误差 0.5746 m 不可用。RTMW3D-X：CPU FP32 约 123 ms/帧；XINT8 2D 误差 80–190 crop px 不可用；补 `Clip` max 后 VitisAI 编译出 152 MB xmodel / 9 子图，但运行 DPU timeout 30 s。**3D NPU 仍未跑通**，详见 [docs/VIDEO_VERIFICATION.md](docs/VIDEO_VERIFICATION.md) |
+| 3D NPU 备选评估（2026-12） | InstantHMR 默认权重：静态 FP32 是 CPU fallback；默认 Quark XINT8 标准化 16 帧重测相对骨架 0.1289 m / 根平移差 0.903 m / `joints_cam` 绝对误差 0.931 m（早期 8 帧为 0.707 m），不可用；XINT8 NPU 编译 18+ 分钟无有效 xmodel。`instanthmr_medium-commercial`：CPU FP32 网络 34.3 ms + mhr-body 9.2 ms（顺序 50.2 ms），相对默认骨架误差 0.1274 m，但 XINT8 相对骨架 0.5746 m 不可用。RTMW3D-X：CPU FP32 128.1 ms/帧；5 个 XINT8 变体 body-17 2D 误差 76–117 crop px 不可用；补 `Clip` max 后 VitisAI 编译出 152.6 MB xmodel / 9 子图，但运行 DPU timeout 30 s。**3D NPU 仍未跑通**，完整数据见 [docs/EXPERIMENT_REPORT.md](docs/EXPERIMENT_REPORT.md) |
 | 实机摄像头全身 FBT | 尚未做（本机摄像头只有头肩构图；用户不方便后退到 2–2.5 m，改用公开视频验证） |
 | VRChat 客户端内验证 | **尚未做**：本次测试期间 VRChat/Steam/SteamVR 均未运行，只验证到真实 UDP 包层 |
 
@@ -114,7 +114,7 @@ python -m xdna1_mocap `
   --dry-run --frames 0
 ```
 
-模型准备（本地离线转换，不随仓库分发）：Hugging Face `momolesang/InstantHMR` 的 `instanthmr.onnx`（FP16，输入 `image [1,3,224,224]` + `cliff_cond [1,3]`）→ 静态 FP32 ONNX。**默认权重许可是 CC BY-NC 4.0（仅非商用开源）**；商用变体为 `instanthmr-medium-commercial.onnx`（官方代码 Apache-2.0，权重 SAM License，PA-MPJPE 72.2 mm，低于默认 48.8 mm）。模型目前只在 CPU 上可用：本机实测静态 FP32 的 VitisAI 编译产物全部 `NO DPU Subgraph Create!`，实际是 CPU fallback；Quark XINT8 精度不可用（默认权重 0.707 m，medium-commercial 0.575 m）；RTMW3D-X 的 XINT8 2D 误差 80–190 crop px 且 NPU DPU timeout；详见 [docs/VIDEO_VERIFICATION.md](docs/VIDEO_VERIFICATION.md)。
+模型准备（本地离线转换，不随仓库分发）：Hugging Face `momolesang/InstantHMR` 的 `instanthmr.onnx`（FP16，输入 `image [1,3,224,224]` + `cliff_cond [1,3]`）→ 静态 FP32 ONNX。**默认权重许可是 CC BY-NC 4.0（仅非商用开源）**；商用变体为 `instanthmr-medium-commercial.onnx`（官方代码 Apache-2.0，权重 SAM License，PA-MPJPE 72.2 mm，低于默认 48.8 mm）。模型目前只在 CPU 上可用：本机实测静态 FP32 的 VitisAI 编译产物全部 `NO DPU Subgraph Create!`，实际是 CPU fallback；标准 16 帧重测 Quark XINT8 相对骨架误差 0.1289 m、根平移差 0.903 m（默认权重；`joints_cam` 绝对误差 0.931 m，早期 8 帧台架为 0.707 m），medium-commercial 0.5746 m；RTMW3D-X 的 XINT8 body-17 2D 误差 76–117 crop px 且 NPU DPU timeout；详见 [docs/EXPERIMENT_REPORT.md](docs/EXPERIMENT_REPORT.md) 与 [docs/VIDEO_VERIFICATION.md](docs/VIDEO_VERIFICATION.md)。
 
 ### 离线单图 / 冒烟测试
 
@@ -159,7 +159,7 @@ python scripts\osc_listen.py --port 9000 --seconds 5
 **还不能：**
 
 - **默认仍是 2.5D**：不加 `--pose3d-model` 时 Z=0、身体旋转为 0，只适合画面平面内的左右/上下/蹲起/抬手；固定 `--body-calib` 假设机位、距离不变。
-- **3D 目前只在 CPU 跑**（InstantHMR FP32，约 48 ms/帧，整链路 13.85 fps @1080p）：XDNA1 NPU 路线尚未打通；默认权重 XINT8 误差 0.707 m；可商用的 `instanthmr_medium-commercial` FP32 45.4 ms/帧、相对默认骨架误差 0.1274 m，但 XINT8 误差 0.5746 m；RTMW3D-X 的 XINT8 2D 误差 80–190 crop px 且 NPU 运行 DPU timeout，均未达切换标准。3D 模式下膝盖/肘部旋转为占位（复用 hip/chest），脚部旋转范围较小，精细肢体扭转未验证。
+- **3D 目前只在 CPU 跑**（InstantHMR FP32，约 48 ms/帧，整链路 13.85 fps @1080p）：XDNA1 NPU 路线尚未打通；默认权重 XINT8 相对骨架 0.1289 m / 根平移差 0.903 m / `joints_cam` 0.931 m；可商用的 `instanthmr_medium-commercial` FP32 网络 34.3 ms + mhr-body 9.2 ms（顺序 50.2 ms）、相对默认骨架误差 0.1274 m，但 XINT8 相对骨架 0.5746 m；RTMW3D-X 的 XINT8 body-17 2D 误差 76–117 crop px 且 NPU 运行 DPU timeout，均未达切换标准。3D 模式下膝盖/肘部旋转为占位（复用 hip/chest），脚部旋转范围较小，精细肢体扭转未验证。
 - **3D 绝对尺度/深度会漂移**：Adowa 全片（手持机位+舞者前移）hip z 漂到 −0.63…3.27 m，属于相对运动估计而非卷尺精度；远距离小目标（人物框高 <~200 px）HMR 会发散，3D 模式应保证全身像素高度充足。
 - 身体位置仅根节点有滤波，关键点抖动仍会传到部分 tracker；脸部表情只有 EMA 平滑。
 - 面捕只覆盖 16 键，没有 EyeLook 眼动、Cheek、LipFunnel/Pucker、Tongue、Jaw 左右/前后；眼镜反光、强逆光、运动模糊会降低 presence 或让表情漂移；面捕仍走 CPU FP32（`facemesh-xint8` 已实测 XDNA1 NPU 误差 30.77 px 不可用）。
@@ -186,6 +186,9 @@ src/xdna1_mocap/
   expressions.py   468 landmarks → Unified Expressions 子集 + head yaw
   trackers.py      COCO-17 → VRChat 8 点 tracker 位置求解、全身门控与 BodyCalibrator
 scripts/osc_listen.py   本地 OSC 抓包/解码探针
+docs/EXPERIMENT_REPORT.md   论文素材报告：完整数据、对比、图表、复现命令与有效性威胁
+docs/data/                  机器可读汇总数据（Adowa trace/summary、Kettlebell summary、InstantHMR/RTMW3D 量化汇总）
+docs/figures/               论文级图表与 generate_figures.py
 docs/VIDEO_VERIFICATION.md  公开视频验证方法、许可、数据与局限（2.5D / 3D / NPU 评估）
 tests/                   40 个离线单元测试 + UDP 回环
 ```

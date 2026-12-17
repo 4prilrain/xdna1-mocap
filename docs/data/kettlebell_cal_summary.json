@@ -1,0 +1,206 @@
+{
+  "frames": 526,
+  "elapsed_s": 15.412,
+  "fps": 34.13,
+  "camera": {
+    "mode": "video",
+    "path": "D:\\RyzenAI-Test\\ref\\videos\\kettlebell_waiters_squat.webm",
+    "width": 1280,
+    "height": 720,
+    "reported_fps": 25.0,
+    "reported_frames": 552,
+    "duration_s": 22.08
+  },
+  "pose": {
+    "enabled": true,
+    "model": "D:\\RyzenAI-Test\\models_ignite\\yolov8n-pose\\yolov8n-pose_cut_xint8.onnx",
+    "provider": "npu",
+    "load_s": 1.451,
+    "warmup_ms": 13.284
+  },
+  "face": {
+    "enabled": false
+  },
+  "osc": {
+    "dry_run": true,
+    "host": "127.0.0.1",
+    "port": 9000,
+    "sent_messages": 0
+  },
+  "tracker_modes": {
+    "calibrating": 60,
+    "full_body": 466
+  },
+  "tracker_coverage": {
+    "head_rotation": 468,
+    "1:hip": 466,
+    "2:chest": 466,
+    "3:left_foot": 466,
+    "4:right_foot": 466,
+    "5:left_knee": 466,
+    "6:right_knee": 466,
+    "7:left_elbow": 466,
+    "8:right_elbow": 466,
+    "head_position": 408
+  },
+  "tracker_position_ranges": {
+    "1:hip": {
+      "x": [
+        -0.2178,
+        0.0778
+      ],
+      "y": [
+        0.4389,
+        1.0923
+      ],
+      "z": [
+        0.0,
+        0.0
+      ]
+    },
+    "2:chest": {
+      "x": [
+        -0.2489,
+        0.0156
+      ],
+      "y": [
+        0.8745,
+        1.7145
+      ],
+      "z": [
+        0.0,
+        0.0
+      ]
+    },
+    "3:left_foot": {
+      "x": [
+        -0.56,
+        0.2489
+      ],
+      "y": [
+        0.0,
+        0.1744
+      ],
+      "z": [
+        0.0,
+        0.0
+      ]
+    },
+    "4:right_foot": {
+      "x": [
+        -0.7778,
+        0.2489
+      ],
+      "y": [
+        0.0,
+        0.1744
+      ],
+      "z": [
+        0.0,
+        0.0
+      ]
+    },
+    "5:left_knee": {
+      "x": [
+        -0.4356,
+        0.2489
+      ],
+      "y": [
+        0.3611,
+        0.5789
+      ],
+      "z": [
+        0.0,
+        0.0
+      ]
+    },
+    "6:right_knee": {
+      "x": [
+        -0.56,
+        0.1556
+      ],
+      "y": [
+        0.3611,
+        0.5789
+      ],
+      "z": [
+        0.0,
+        0.0
+      ]
+    },
+    "7:left_elbow": {
+      "x": [
+        -0.4667,
+        0.2489
+      ],
+      "y": [
+        0.5167,
+        1.9478
+      ],
+      "z": [
+        0.0,
+        0.0
+      ]
+    },
+    "8:right_elbow": {
+      "x": [
+        -0.4978,
+        0.3111
+      ],
+      "y": [
+        0.5789,
+        2.0101
+      ],
+      "z": [
+        0.0,
+        0.0
+      ]
+    }
+  },
+  "pose_score_mean": 0.9316,
+  "pose_detect_ratio": 1.0,
+  "face_detect_ratio": 0.0,
+  "face_presence_mean": null,
+  "timings_ms_median": {
+    "face": 0.0,
+    "pose": 19.679,
+    "send": 0.0,
+    "solve": 0.09,
+    "total": 19.79
+  },
+  "last_expressions": {},
+  "calibration_progress": [
+    0,
+    0
+  ],
+  "body_calibration_progress": [
+    60,
+    60
+  ],
+  "body_geometry": {
+    "meters_per_pixel": 0.003889,
+    "ground_y_px": 644.86,
+    "origin_x_px": 640.0,
+    "torso_px": 128.56,
+    "samples": 60
+  },
+  "last_tracker": {
+    "mode": "full_body",
+    "head_has_position": true,
+    "trackers": {
+      "1": "hip",
+      "2": "chest",
+      "3": "left_foot",
+      "4": "right_foot",
+      "5": "left_knee",
+      "6": "right_knee",
+      "7": "left_elbow",
+      "8": "right_elbow"
+    },
+    "meters_per_pixel": 0.003889,
+    "head_yaw_deg": 49.97,
+    "reasons": []
+  },
+  "preview": "D:\\RyzenAI-Test\\live\\video_last_kettlebell_cal.jpg",
+  "video_output": "D:\\RyzenAI-Test\\live\\video_annotated_kettlebell_cal.mp4"
+}

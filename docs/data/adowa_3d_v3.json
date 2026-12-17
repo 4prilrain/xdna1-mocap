@@ -1,0 +1,320 @@
+{
+  "frames": 929,
+  "elapsed_s": 67.066,
+  "fps": 13.85,
+  "camera": {
+    "mode": "video",
+    "path": "D:\\RyzenAI-Test\\ref\\videos\\adowa_dance_01.webm",
+    "width": 1920,
+    "height": 1080,
+    "reported_fps": 25.0,
+    "reported_frames": 929,
+    "duration_s": 37.16
+  },
+  "pose": {
+    "enabled": true,
+    "model": "D:\\RyzenAI-Test\\models_ignite\\yolov8n-pose\\yolov8n-pose_cut_xint8.onnx",
+    "provider": "npu",
+    "load_s": 0.706,
+    "warmup_ms": 13.102
+  },
+  "pose3d": {
+    "enabled": true,
+    "model": "D:\\RyzenAI-Test\\ref\\models3d\\instanthmr_fp32_static.onnx",
+    "provider": "cpu",
+    "load_s": 0.651
+  },
+  "face": {
+    "enabled": false
+  },
+  "osc": {
+    "dry_run": true,
+    "host": "127.0.0.1",
+    "port": 9000,
+    "sent_messages": 0
+  },
+  "tracker_modes": {
+    "full_body_3d": 929
+  },
+  "tracker_coverage": {
+    "1:hip": 929,
+    "2:chest": 929,
+    "3:left_foot": 929,
+    "4:right_foot": 929,
+    "5:left_knee": 929,
+    "6:right_knee": 929,
+    "7:left_elbow": 929,
+    "8:right_elbow": 929,
+    "head_rotation": 929,
+    "head_position": 929
+  },
+  "tracker_position_ranges": {
+    "1:hip": {
+      "x": [
+        -0.4217,
+        1.2215
+      ],
+      "y": [
+        0.2472,
+        0.7411
+      ],
+      "z": [
+        -0.627,
+        3.2656
+      ]
+    },
+    "2:chest": {
+      "x": [
+        -0.3524,
+        1.1841
+      ],
+      "y": [
+        0.7423,
+        1.23
+      ],
+      "z": [
+        -0.5325,
+        3.3083
+      ]
+    },
+    "3:left_foot": {
+      "x": [
+        -0.6249,
+        1.3504
+      ],
+      "y": [
+        0.0,
+        0.3348
+      ],
+      "z": [
+        -0.751,
+        3.1579
+      ]
+    },
+    "4:right_foot": {
+      "x": [
+        -0.6771,
+        1.2458
+      ],
+      "y": [
+        0.0,
+        0.307
+      ],
+      "z": [
+        -0.8279,
+        2.9868
+      ]
+    },
+    "5:left_knee": {
+      "x": [
+        -0.5002,
+        1.4627
+      ],
+      "y": [
+        -0.0049,
+        0.5446
+      ],
+      "z": [
+        -0.5632,
+        3.0496
+      ]
+    },
+    "6:right_knee": {
+      "x": [
+        -0.6144,
+        1.31
+      ],
+      "y": [
+        0.049,
+        0.5313
+      ],
+      "z": [
+        -0.629,
+        3.1755
+      ]
+    },
+    "7:left_elbow": {
+      "x": [
+        -0.4393,
+        1.444
+      ],
+      "y": [
+        0.4324,
+        1.2562
+      ],
+      "z": [
+        -0.3425,
+        3.3926
+      ]
+    },
+    "8:right_elbow": {
+      "x": [
+        -0.6801,
+        1.1539
+      ],
+      "y": [
+        0.5598,
+        1.3851
+      ],
+      "z": [
+        -0.6844,
+        3.3475
+      ]
+    }
+  },
+  "tracker_rotation_ranges": {
+    "1:hip": {
+      "rx": [
+        -24.43,
+        43.34
+      ],
+      "ry": [
+        -179.99,
+        179.87
+      ],
+      "rz": [
+        -19.93,
+        26.48
+      ]
+    },
+    "2:chest": {
+      "rx": [
+        -25.63,
+        43.31
+      ],
+      "ry": [
+        -179.87,
+        179.23
+      ],
+      "rz": [
+        -18.38,
+        26.54
+      ]
+    },
+    "3:left_foot": {
+      "rx": [
+        -0.0,
+        4.02
+      ],
+      "ry": [
+        -179.52,
+        179.54
+      ],
+      "rz": [
+        -5.11,
+        0.0
+      ]
+    },
+    "4:right_foot": {
+      "rx": [
+        -11.07,
+        8.99
+      ],
+      "ry": [
+        -179.64,
+        179.41
+      ],
+      "rz": [
+        -6.32,
+        10.64
+      ]
+    },
+    "5:left_knee": {
+      "rx": [
+        -24.43,
+        43.34
+      ],
+      "ry": [
+        -179.99,
+        179.87
+      ],
+      "rz": [
+        -19.93,
+        26.48
+      ]
+    },
+    "6:right_knee": {
+      "rx": [
+        -24.43,
+        43.34
+      ],
+      "ry": [
+        -179.99,
+        179.87
+      ],
+      "rz": [
+        -19.93,
+        26.48
+      ]
+    },
+    "7:left_elbow": {
+      "rx": [
+        -25.63,
+        43.31
+      ],
+      "ry": [
+        -179.87,
+        179.23
+      ],
+      "rz": [
+        -18.38,
+        26.54
+      ]
+    },
+    "8:right_elbow": {
+      "rx": [
+        -25.63,
+        43.31
+      ],
+      "ry": [
+        -179.87,
+        179.23
+      ],
+      "rz": [
+        -18.38,
+        26.54
+      ]
+    }
+  },
+  "pose_score_mean": 0.8784,
+  "pose_detect_ratio": 1.0,
+  "face_detect_ratio": 0.0,
+  "face_presence_mean": null,
+  "timings_ms_median": {
+    "face": 0.0,
+    "pose": 18.339,
+    "pose3d": 48.257,
+    "send": 0.0,
+    "solve": 50.229,
+    "total": 68.511
+  },
+  "last_expressions": {},
+  "calibration_progress": [
+    0,
+    0
+  ],
+  "body_calibration_progress": [
+    0,
+    0
+  ],
+  "body_geometry": null,
+  "last_tracker": {
+    "mode": "full_body_3d",
+    "head_has_position": true,
+    "trackers": {
+      "1": "hip",
+      "2": "chest",
+      "3": "left_foot",
+      "4": "right_foot",
+      "5": "left_knee",
+      "6": "right_knee",
+      "7": "left_elbow",
+      "8": "right_elbow"
+    },
+    "meters_per_pixel": null,
+    "head_yaw_deg": 111.92,
+    "reasons": []
+  },
+  "preview": null,
+  "video_output": null
+}
