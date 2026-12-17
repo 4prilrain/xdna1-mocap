@@ -42,13 +42,34 @@ def _parse_center(value: str | None) -> tuple[float, float] | None:
     return float(parts[0]), float(parts[1])
 
 
+def _with_cpu_fallback(name: str, requested: str, make_npu, make_cpu):
+    """Build a component NPU-first and fall back to CPU when NPU cannot run.
+
+    ``requested`` may be ``"cpu"``, ``"npu"`` or ``"auto"``.  Both ``"npu"``
+    and ``"auto"`` try the NPU factory first; any exception (missing xclbin,
+    VitisAI EP unavailable, compile/runtime failure) triggers the CPU factory
+    and returns a human-readable ``fallback_reason``.
+    """
+    if requested == "cpu":
+        return make_cpu(), None
+    try:
+        return make_npu(), None
+    except Exception as exc:  # pragma: no cover - exercised with mocks in tests
+        reason = f"{type(exc).__name__}: {exc}"
+        print(
+            f"[xdna1-mocap] {name}: NPU unavailable ({reason}); falling back to CPU",
+            file=sys.stderr,
+        )
+        return make_cpu(), reason
+
+
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="xdna1_mocap",
         description="XDNA1 NPU pose + CPU face mesh -> VRChat OSC trackers and face blob",
     )
     p.add_argument("--pose-model", help="head-cut XINT8 YOLOv8n-pose ONNX")
-    p.add_argument("--pose-provider", choices=["npu", "cpu"], default="npu")
+    p.add_argument("--pose-provider", choices=["npu", "cpu", "auto"], default="npu", help="npu/auto try NPU first and fall back to CPU when unavailable")
     p.add_argument("--xclbin", help="Phoenix 4x4 xclbin (NPU only)")
     p.add_argument("--cache-dir", help="VitisAI compilation cache dir (NPU only)")
     p.add_argument("--pose-cache-key", default="xdna1_pose_v1")
@@ -56,7 +77,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-pose", action="store_true")
 
     p.add_argument("--face-model", help="MediaPipe face_landmark ONNX (FP32 recommended)")
-    p.add_argument("--face-provider", choices=["cpu", "npu"], default="cpu")
+    p.add_argument("--face-provider", choices=["cpu", "npu", "auto"], default="cpu", help="auto uses NPU only for *preluconv*.onnx models, else CPU")
     p.add_argument("--face-cache-dir", default=None)
     p.add_argument("--face-side", type=float, default=None, help="override square crop side (px)")
     p.add_argument("--face-center", default=None, help="override crop center 'cx,cy' (px)")
@@ -65,7 +86,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--yaw-offset", type=float, default=0.0, help="manual head yaw offset in degrees")
     p.add_argument("--body-calib", type=int, default=0, help="full-body calibration window in frames (e.g. 60 ≈ 2s; 0 = per-frame bbox scale)")
     p.add_argument("--pose3d-model", help="InstantHMR MHR70 ONNX; enables 3D trackers (positions + rotations)")
-    p.add_argument("--pose3d-provider", choices=["cpu", "npu"], default="cpu")
+    p.add_argument("--pose3d-provider", choices=["cpu", "npu", "auto"], default="cpu", help="InstantHMR NPU is unavailable; npu/auto fall back to CPU FP32")
     p.add_argument("--pose3d-xclbin", help="Phoenix 4x4 xclbin for 3D NPU (defaults to --xclbin)")
     p.add_argument("--pose3d-cache-dir", help="VitisAI cache dir for 3D model")
     p.add_argument("--pose3d-cache-key", default="xdna1_instanthmr_v1")
@@ -324,9 +345,16 @@ def main(argv: list[str] | None = None) -> int:
         from .pose3d import InstantHMR
 
         t0 = time.perf_counter()
+        pose3d_fallback = None
+        pose3d_provider = "cpu"
+        if args.pose3d_provider in ("npu", "auto"):
+            pose3d_fallback = (
+                "InstantHMR has no validated NPU path: FP16/FP32 fall back to CPU and "
+                "XINT8 degrades joints_cam MAE to ~0.93 m; using CPU FP32"
+            )
         pose3d = InstantHMR(
             args.pose3d_model,
-            provider=args.pose3d_provider,
+            provider=pose3d_provider,
             xclbin=args.pose3d_xclbin or args.xclbin,
             cache_dir=args.pose3d_cache_dir or args.cache_dir,
             cache_key=args.pose3d_cache_key,
@@ -334,7 +362,9 @@ def main(argv: list[str] | None = None) -> int:
         pose3d_info = {
             "enabled": True,
             "model": str(Path(args.pose3d_model)),
-            "provider": args.pose3d_provider,
+            "requested_provider": args.pose3d_provider,
+            "provider": pose3d_provider,
+            "fallback_reason": pose3d_fallback,
             "load_s": round(time.perf_counter() - t0, 3),
         }
 
@@ -342,19 +372,31 @@ def main(argv: list[str] | None = None) -> int:
         from xdna1_pose import PoseEstimator
 
         t0 = time.perf_counter()
-        pose = PoseEstimator(
-            args.pose_model,
-            provider=args.pose_provider,
-            xclbin=args.xclbin,
-            cache_dir=args.cache_dir,
-            cache_key=args.pose_cache_key,
-            conf_thres=args.pose_conf,
+
+        def _make_pose(prov: str):
+            est = PoseEstimator(
+                args.pose_model,
+                provider=prov,
+                xclbin=args.xclbin,
+                cache_dir=args.cache_dir,
+                cache_key=args.pose_cache_key,
+                conf_thres=args.pose_conf,
+            )
+            return est, est.warmup(2)
+
+        pose, pose_fallback = _with_cpu_fallback(
+            "pose",
+            args.pose_provider,
+            lambda: _make_pose("npu"),
+            lambda: _make_pose("cpu"),
         )
-        warm = pose.warmup(2)
+        pose, warm = pose
         pose_info = {
             "enabled": True,
             "model": str(Path(args.pose_model)),
+            "requested_provider": args.pose_provider,
             "provider": pose.provider,
+            "fallback_reason": pose_fallback,
             "load_s": round(time.perf_counter() - t0, 3),
             "warmup_ms": round(warm, 3),
         }
@@ -362,18 +404,45 @@ def main(argv: list[str] | None = None) -> int:
         from facemesh_xint8 import FaceMesh
 
         t0 = time.perf_counter()
-        face = FaceMesh(
-            args.face_model,
-            provider=args.face_provider,
-            xclbin=args.xclbin,
-            cache_dir=args.face_cache_dir or args.cache_dir,
-            cache_key="facemesh_xint8_v1",
-        )
-        warm = face.warmup(2)
+        face_name = Path(args.face_model).name.lower()
+        face_npu_compatible = "preluconv" in face_name
+        face_cache_key = "facemesh_preluconv_v1" if face_npu_compatible else "facemesh_xint8_v1"
+
+        def _make_face(prov: str):
+            est = FaceMesh(
+                args.face_model,
+                provider=prov,
+                xclbin=args.xclbin,
+                cache_dir=args.face_cache_dir or args.cache_dir,
+                cache_key=face_cache_key,
+            )
+            return est, est.warmup(2)
+
+        face_fallback = None
+        if args.face_provider == "cpu":
+            face, warm = _make_face("cpu")
+        elif not face_npu_compatible:
+            face_fallback = (
+                "face model is not NPU-compatible (PReLU graph); use a "
+                "*preluconv*.onnx model for NPU, falling back to CPU"
+            )
+            if args.face_provider == "npu":
+                print(f"[xdna1-mocap] face: {face_fallback}", file=sys.stderr)
+            face, warm = _make_face("cpu")
+        else:
+            face, face_fallback = _with_cpu_fallback(
+                "face",
+                "npu",
+                lambda: _make_face("npu"),
+                lambda: _make_face("cpu"),
+            )
+            face, warm = face
         face_info = {
             "enabled": True,
             "model": str(Path(args.face_model)),
+            "requested_provider": args.face_provider,
             "provider": face.provider,
+            "fallback_reason": face_fallback,
             "load_s": round(time.perf_counter() - t0, 3),
             "warmup_ms": round(warm, 3),
         }

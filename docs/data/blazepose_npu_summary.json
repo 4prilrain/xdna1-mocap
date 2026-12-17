@@ -1,0 +1,87 @@
+{
+  "model": "MediaPipe BlazePose GHUM full pose_landmarks_detector (Unity inference-engine-blaze-pose, Apache-2.0)",
+  "source": "https://huggingface.co/unity/inference-engine-blaze-pose",
+  "paper": "BlazePose GHUM Holistic, arXiv:2206.11678",
+  "input": "image [1,256,256,3] NHWC RGB float32 [0,1]",
+  "outputs": {
+    "Identity": "[1,195] = 39 x (x_px, y_px, z, visibility, presence); first 33 used",
+    "Identity_4": "[1,117] = 39 x (x,y,z) world landmarks in metres, hip-centred"
+  },
+  "eval_protocol": {
+    "frames": 16,
+    "video": "adowa_dance_01.webm (1920x1080, CC BY-SA 4.0, Quami43)",
+    "frame_indices": [0, 60, 120, 174, 232, 290, 348, 406, 464, 522, 580, 638, 696, 754, 812, 870],
+    "reference": "same BlazePose full FP32 CPU outputs on the same crops",
+    "lm_metric": "mean L2 error over 33 landmarks in 256x256 crop pixels",
+    "wl_metric": "mean L2 error over 33 world landmarks in metres"
+  },
+  "fp32_cpu": {
+    "latency_median_ms": 2.53,
+    "latency_mean_ms": 2.87,
+    "onnx_bytes": 12505800,
+    "nodes": 155
+  },
+  "npu_per_tensor_xint8": {
+    "quantization": "Quark XINT8 default, per-tensor weights + per-tensor uint8 activations",
+    "onnx_bytes": 3360251,
+    "npu_compile_s": 12.0,
+    "xmodel_bytes": 10224289,
+    "npu_latency_ms_median": 4.63,
+    "lm_xy_mae_px": 50.70,
+    "lm_xy_p95_px": 98.0,
+    "lm_xy_max_px": 126.0,
+    "world_mae_m": 0.7827,
+    "world_p95_m": 1.414,
+    "world_max_m": 1.710,
+    "usable": false,
+    "note": "NPU executes fast but output accuracy collapses; slower than CPU FP32 median 2.53 ms anyway"
+  },
+  "npu_per_channel_xint8": {
+    "quantization": "Quark XINT8 per_channel=True; direct compile rejected, bias-folded graph compiled",
+    "onnx_bytes": 3822677,
+    "npu_compile_s": 589.0,
+    "xmodel_bytes": 379269547,
+    "npu_latency_ms_median": 17.50,
+    "lm_xy_mae_px": 31.69,
+    "world_mae_m": 0.5914,
+    "world_max_m": 1.7263,
+    "usable": false,
+    "note": "compiled xmodel outputs disagree with CPU quantized model (lm diff 31.17 px, world diff 0.511 m); Quark rejects enable_npu_cnn=True with per_channel=True"
+  },
+  "cpu_per_channel_xint8": {
+    "pc_minmax": {"lm_px": 9.97, "lm_p95_px": 23.5, "lm_max_px": 47.0, "world_m": 0.2214, "world_p95_m": 0.492, "world_max_m": 0.607},
+    "pc_minmse": {"lm_px": 8.15, "lm_p95_px": 19.8, "lm_max_px": 37.0, "world_m": 0.1823, "world_p95_m": 0.354, "world_max_m": 0.486},
+    "pc_pct": {"lm_px": 10.08, "lm_p95_px": 21.6, "lm_max_px": 42.0, "world_m": 0.2249, "world_p95_m": 0.489, "world_max_m": 0.776},
+    "note": "CPU-only path, not NPU-compatible; error is dominated by per-tensor int8 activations"
+  },
+  "weight_only_simulation_fp32_activations": {
+    "per_tensor": {"lm_px": 119.01, "lm_p95_px": 200.2, "lm_max_px": 256.0, "world_m": 1.212, "world_p95_m": 2.23, "world_max_m": 2.63},
+    "per_channel": {"lm_px": 3.78, "lm_p95_px": 9.9, "lm_max_px": 22.0, "world_m": 0.054, "world_p95_m": 0.13, "world_max_m": 0.27}
+  },
+  "activation_only_simulation_fp32_weights": {
+    "quark_default_calibration": {"lm_px": 7.81, "lm_p95_px": 17.8, "lm_max_px": 26.0, "world_m": 0.160, "world_p95_m": 0.31, "world_max_m": 0.46},
+    "minmax_calibration": {"lm_px": 8.06, "lm_p95_px": 17.8, "lm_max_px": 31.0, "world_m": 0.215, "world_p95_m": 0.43, "world_max_m": 0.70},
+    "note": "all 73 Conv weights kept FP32 via nodes_to_exclude; Quark still quantizes activations"
+  },
+  "weight_range_clipping": {
+    "clip_at_k_times_rms": {
+      "k2": {"fp32_wl_m": 6.0406, "quant_lm_px": 6.301, "quant_wl_m": 0.1476},
+      "k5": {"fp32_wl_m": 4.3336, "quant_lm_px": 30.753, "quant_wl_m": 0.4065},
+      "k20": {"fp32_wl_m": 0.5953, "quant_lm_px": 76.012, "quant_wl_m": 1.1400}
+    },
+    "note": "outlier weights are essential to FP32 accuracy; clipping destroys the model before quantization helps"
+  },
+  "multi_level_residual_weight_split": {
+    "levels2": {"fp32_lm_px": 0.73, "fp32_wl_m": 0.0182, "quant_lm_px": 14.59, "quant_wl_m": 0.2198, "onnx_bytes": 7318749},
+    "levels3": {"fp32_lm_px": 0.003, "fp32_wl_m": 0.0001, "quant_lm_px": 12.97, "quant_wl_m": 0.2471, "onnx_bytes": 11101425},
+    "levels4": {"fp32_lm_px": 0.0, "fp32_wl_m": 0.0, "quant_lm_px": 15.54, "quant_wl_m": 0.2723, "onnx_bytes": 14884174},
+    "note": "residual branches fix weight precision but add quantized Add nodes; accuracy plateaus at activation-quant floor"
+  },
+  "channel_group_split": {
+    "groups2": {"lm_px": 55.17, "world_m": 0.716},
+    "groups4": {"lm_px": 51.40, "world_m": 0.610},
+    "groups8": {"lm_px": 66.51, "world_m": 0.686},
+    "note": "splitting output channels into per-tensor groups + Concat/Gather does not beat residual split"
+  },
+  "conclusion": "BlazePose GHUM cannot be made usable on XDNA1 through Quark per-tensor PTQ: per-tensor weights alone cost 119 px / 1.21 m, per-tensor int8 activations alone cost 7.8-8.1 px / 0.16-0.22 m, and per-channel weight quantization is unsupported/broken on the NPU. Combined best NPU-compatible result is 50.7 px / 0.78 m; best CPU per-channel result is 8.15 px / 0.18 m. Route closed for 3D NPU mainline; InstantHMR FP32 CPU remains the accurate 3D backend."
+}

@@ -11,12 +11,12 @@
 
 本文记录了一套面向 VRChat 的低成本异构动作捕捉与面部捕捉系统，目标是在 Ryzen 7 7840HS 上尽量用 XDNA1 NPU 承担姿态推理、避免与 VRChat 争抢 GPU。系统由公开模型与自研适配层组成：YOLOv8n-pose（XINT8）在 NPU 上完成 2D 人体检测；2.5D 固定机位求解器与 3D InstantHMR 求解器分别提供 8 个身体 tracker + head 的 VRChat OSC tracker 输出；MediaPipe Face Mesh 468 点配合几何映射输出 16 个 Unified Expressions 输入。
 
-本文汇总了 2026-12-17 全部实测：NPU 微基准（SESR、YOLOv8n-pose）、实机摄像头（1280×720@30fps）动捕与面捕、526 帧与 929 帧公开视频验证，以及 3 个 3D 模型（InstantHMR 默认权重、InstantHMR medium-commercial、RTMW3D-X）的 CPU FP32 / Quark XINT8 / VitisAI NPU 评估。主要结论如下：
+本文汇总了 2026-12-17/18 全部实测：NPU 微基准（SESR、YOLOv8n-pose）、实机摄像头（1280×720@30fps）动捕与面捕、526 帧与 929 帧公开视频验证，3 个 3D 模型（InstantHMR 默认权重、InstantHMR medium-commercial、RTMW3D-X）的 CPU FP32 / Quark XINT8 / VitisAI NPU 评估，以及后续 NPU-first 专项（FaceMesh PReLU 重写、MiDaS-Small 深度、BlazePose GHUM 3D 的 per-tensor/per-channel/权重裁剪/残差拆分/分组拆分量化，和 CLI 自动回退封装）。主要结论如下：
 
 1. **XDNA1 NPU 可稳定承担 2D CNN 姿态检测**：YOLOv8n-pose 纯推理 11.60 ms（随机输入，50 次均值），相对 CPU XINT8 42.51 ms 加速 3.66×；真实摄像头 100 帧连续测试端到端 29.8 fps（摄像头 30 fps 上限），100% 检出。
 2. **2.5D 固定机位方案可作为基线，但不满足 VRChat 转身/距离变化需求**：Kettlebell 视频 526 帧 34.13 fps，`full_body` 466 帧，标定后髋高随站立（≈1.0 m）到深蹲（0.53 m）合理变化；但 Z 恒为 0、身体旋转恒为 0，仅适用于固定机位。
 3. **3D 主线已可用，但 3D 推理在 CPU 上**：InstantHMR（CPU FP32）在 Adowa 929 帧（1080p，含转身、背对与手持机位变化）上 929/929 帧为 `full_body_3d`，13.85 fps；单帧中位耗时 pose 18.34 ms + solve 50.23 ms（其中 pose3d 48.26 ms）= total 68.51 ms。当前整链路为 **NPU 2D + CPU 3D + CPU 面捕**，VRChat 仍可使用 GPU。
-4. **XDNA1 上的 3D NPU 路线未打通**：默认 InstantHMR XINT8 相对骨架误差 0.1289 m、相机平移差 0.903 m、`joints_cam` 绝对误差 0.931 m，且旧版 XINT8 NPU 编译 18+ 分钟无有效 xmodel；medium-commercial XINT8 相对骨架误差 0.5746 m、平移差 2.809 m；RTMW3D-X XINT8 所有 5 种量化变体 body-17 的 2D 误差均在 76–117 crop px，NPU 编译虽在补齐 3 个 `Clip` 节点后成功生成 152.6 MB xmodel（9 个 IPU 子图），但运行在首个 DPU 子图 30 s 超时（`ERT_CMD_STATE_ERR`）。
+4. **XDNA1 上的 3D NPU 路线未打通，且 BlazePose 纯 CNN 3D 同样失败**：默认 InstantHMR XINT8 相对骨架误差 0.1289 m、相机平移差 0.903 m、`joints_cam` 绝对误差 0.931 m，且旧版 XINT8 NPU 编译 18+ 分钟无有效 xmodel；medium-commercial XINT8 相对骨架误差 0.5746 m、平移差 2.809 m；RTMW3D-X XINT8 所有 5 种量化变体 body-17 的 2D 误差均在 76–117 crop px，NPU 编译虽在补齐 3 个 `Clip` 节点后成功生成 152.6 MB xmodel（9 个 IPU 子图），但运行在首个 DPU 子图 30 s 超时（`ERT_CMD_STATE_ERR`）。BlazePose GHUM full 的 NPU 兼容 per-tensor XINT8 达 50.70 px / 0.783 m，per-channel 权重在 NPU 上被拒绝或运行错误；仅 per-tensor 激活量化即造成 7.8–8.1 px / 0.16–0.22 m。FaceMesh 经 PReLU 重写后 NPU 可跑（6.51 px、13.81 ms）但仍比 CPU FP32（2.26 ms）慢约 6×；MiDaS-Small 深度 NPU 18.36 ms 可跑但未接 3D lifting。CLI 已统一支持 `auto` NPU-first 与异常自动回退 CPU。
 
 ---
 
@@ -33,7 +33,7 @@ VRChat 的全身追踪（FBT）与面部追踪（FT）通常依赖 SteamVR Track
 1. **可运行的 XDNA1 异构流水线**：YOLOv8n-pose XINT8 在 XDNA1 NPU 上运行，3D 由 InstantHMR CPU FP32 承担，面部由 Face Mesh CPU 承担；全部通过 VRChat OSC Tracker 协议输出。
 2. **两个公开视频验证协议**：固定机位 2.5D 协议（Kettlebell，含尺度标定消融）与可转身/背对/机位变化的 3D 协议（Adowa，主验证；Karate Hean Sandan，远距离负样本）。
 3. **完整的 3D NPU 评估**：对 InstantHMR 默认权重、InstantHMR medium-commercial（v1.1）、RTMW3D-X 做了 CPU FP32、Quark XINT8、VitisAI EP 的精度-延迟-工具链评估，并记录可复现的失败模式（PReLU/Expand 切图、`Clip` 缺省 max、152 MB xmodel DPU timeout、SimCC logits 量化崩溃）。
-4. **可复现工程资产**：4 个公开 GitHub 仓库（`xdna1-pose`、`facemesh-xint8`、`vrc-osc-bridge`、`xdna1-mocap`），40 个单元测试，机器可读汇总数据与 5 张论文级图表。
+4. **可复现工程资产**：4 个公开 GitHub 仓库（`xdna1-pose`、`facemesh-xint8`、`vrc-osc-bridge`、`xdna1-mocap`），44 个单元测试，机器可读汇总数据与 5 张论文级图表；CLI 的 `--pose/face/pose3d-provider auto` 提供 NPU 优先、异常自动回退 CPU，并在摘要 JSON 记录实际 provider 与回退原因。
 
 ---
 
@@ -422,6 +422,57 @@ $$
 
 结论：**RTMW3D-X 在本机 XDNA1（4×4）上量化精度与 DPU 运行均未通过**，暂不接入 `xdna1_mocap`。
 
+#### 4.5.4 FaceMesh PReLU 重写、MiDaS 深度与 BlazePose GHUM 的 NPU 量化补充（2026-12-18）
+
+本节记录围绕“把尽可能多负载放在 NPU 上，仅当 NPU 完全不可用时才退 CPU/GPU”完成的三组补充实验；机器可读汇总见 `docs/data/blazepose_npu_summary.json` 与 `docs/NPU_FIRST_POLICY.md`。
+
+**(a) FaceMesh NPU 复活尝试（精确代数重写 PReLU）**
+
+原 `face_landmark_barracuda.onnx` 的 23 个 per-channel PReLU 无法在 NPU 上正确执行（原 NPU 误差 30.77 px）。利用恒等式
+
+$$
+\mathrm{PReLU}(x,\alpha)=\mathrm{ReLU}(x)-\mathrm{Conv}_{1\times1,\ depthwise}\big(\mathrm{ReLU}(x)-x,\ \alpha\big)
+$$
+
+将全部 PReLU 改写为 `Relu → Sub → Conv(group=C) → Sub`（FP32 与原子图逐值完全相等），再 Quark 量化得到 829,187 B 的 XINT8 子图。NPU 可编译运行，但：
+
+- 460×460 crop 相对 FP32 误差均值 **6.51 px / p95 12.16 / max 20.11**（原模型 NPU 为 30.77 px），presence 36.5，精度可用；
+- 延迟 **13.81 ms（中位 13.7 ms）**，而 CPU FP32 仅 **2.26 ms**、CPU XINT8 4.69 ms；
+- 另一 per-channel `Mul` 等价变体精度相近但 NPU 14.6 ms；固定 scalar LeakyReLU 替换全部 PReLU（25–280 px）和逐层 tuned scalar（25.89 px）均不可用。
+
+结论：FaceMesh NPU 路径“能跑但慢约 6×”，仅在显式要求 NPU 面捕时通过 `*preluconv*.onnx` 模型启用，默认面捕仍用 CPU FP32。
+
+**(b) MiDaS-Small 单目深度 NPU（储备，不接主线）**
+
+从 `Heliosoph/midas-small-onnx` 下载并静态化为 195 nodes 子图（输入 `image [1,3,256,256]`，输出 `[1,1,256,256]`，MIT 许可）。Quark XINT8 产物 16,860,113 B，NPU 中位 18.21 ms / 均值 18.36 ms，CPU FP32 20.96 ms。与 FP32 参考的相关系数：raw_check **0.96785**（线性拟合 MAE 43.22）、Adowa frame300 **0.84356**（MAE 110.59）；CPU XINT8 对应 0.96602 / 0.85950，说明 NPU 数值基本对齐 CPU XINT8。但输出为相对逆深度，缺乏 2D→3D lifting、绝对尺度与脚部深度可信度验证，暂不接入主链。
+
+**(c) BlazePose GHUM full（33 点 3D）NPU 路线闭环**
+
+模型来自 Hugging Face `unity/inference-engine-blaze-pose`（Apache-2.0；论文 arXiv:2206.11678），输入 `[1,256,256,3]` NHWC RGB `[0,1]`，输出 33 点 2D + 33 点 hip-centred 米制 world landmarks（+X 图像右、+Y 下、+Z 远离相机，与现有 `Pose3DSolver` 约定一致）。提取纯 CNN 子图（155 nodes，去掉 detection/aux 输出，FP32 12,505,800 B）后，CPU FP32 纯推理中位 **2.53 ms**（均值 2.87 ms）；相对 InstantHMR FP32 的 16 帧 Adowa 关节位置 MAE 均值 0.138 m（髋中心，髋 0.032 / 肩 0.082–0.090 / 膝 0.135–0.142 / 踝 0.173–0.225 m），hip/chest/head/foot 原始旋转角差分别 17.8°/15.6°/34.0°/40.1–53.9°（仅作为模型间一致性参考，不是 3D 真值）。重量化瓶颈如下（16 帧 Adowa，统一以同一模型 FP32 CPU 输出为参考）：
+
+**表 4-13a BlazePose GHUM full 量化方案对比（`docs/data/blazepose_npu_summary.json`）**
+
+| 方案 | lm xy MAE / p95 / max（256 crop px） | world MAE / p95 / max（m） | 延迟与成本 | 结论 |
+|---|---:|---:|---|---|
+| FP32 CPU（参考） | 0 | 0 | 2.53 ms 中位；12.5 MB | 基准 |
+| **per-tensor XINT8（NPU 兼容）** | **50.70 / 98.0 / 126** | **0.783 / 1.41 / 1.71** | NPU **4.63 ms**；编译 12 s；xmodel 10.2 MB | 精度报废 |
+| 仅 per-tensor 权重 + FP32 激活 | 119.01 / 200.2 / 256 | 1.212 / 2.23 / 2.63 | 仿真 | 权重动态范围是首要误差源 |
+| 仅 per-channel 权重 + FP32 激活 | 3.78 / 9.9 / 22 | 0.054 / 0.13 / 0.27 | 仿真 | 权重必须 per-channel |
+| 仅 int8 激活（权重全 FP32，默认标定） | 7.81 / 17.8 / 26 | 0.160 / 0.31 / 0.46 | Quark `nodes_to_exclude` | 即使权重完美仍有 ~8 px / 0.16 m |
+| 仅 int8 激活（权重全 FP32，MinMax） | 8.06 / 17.8 / 31 | 0.215 / 0.43 / 0.70 | 同上 | 同上 |
+| CPU per-channel XINT8（MinMax / 默认） | 9.97 / 23.5 / 47；8.15 / 19.8 / 37 | 0.221 / 0.492 / 0.607；0.182 / 0.354 / 0.486 | CPU-only | NPU 不支持 per-channel |
+| **per-channel XINT8 → NPU** | 31.69 | 0.591 / — / 1.726 | 编译 **589 s**；xmodel **379 MB**；NPU 17.50 ms | 输出与 CPU 量化不一致，不可用 |
+| 权重裁剪 `k×rms`（k=2/5/20）+ per-tensor | 6.30 / 30.75 / 76.01 | 0.148 / 0.407 / 1.140 | — | 裁剪前 FP32 误差已达 0.6–6 m，离群权重不可剪 |
+| 多级残差权重拆分（2/3/4 层，每层 per-tensor） | 14.59 / 12.97 / 15.54 | 0.220 / 0.247 / 0.272 | 2–4× Conv 数 + 额外 Add 量化 | 权重误差→0，但新增 Add 量化把误差顶在激活量化地板 |
+| 输出通道分组拆分（2/4/8 组 + Concat/Gather） | 55.2 / 51.4 / 66.5 | 0.716 / 0.610 / 0.686 | 同量级 + Gather/Concat | 不优于残差拆分 |
+
+根因与结论：
+
+1. 模型由 TensorFlow BatchNorm 折叠而来，73 个 Conv 中 20 个 `maxabs/rms > 20`、最高 **73.6**；per-tensor int8 步长过大，小权重被大量舍入为 0。Quark `enable_npu_cnn=True` 明确只支持 per-tensor 权重（`per_channel=True` 被拒绝）；强行把 per-channel 的 bias `DequantizeLinear` 折回 FP32 后虽然编译通过，但 VitisAI 生成的 379 MB xmodel 输出错误且耗时 17.5 ms。
+2. 即使权重完全 FP32，73 层 per-tensor uint8 激活量化本身也造成 **7.8–8.1 px / 0.16–0.22 m** 误差，已接近 per-channel CPU XINT8 的总误差（8.15 px / 0.182 m）；要再降只能做 QAT 或每通道激活量化，均超出当前 XDNA1 PTQ 工具链。
+3. 速度上没有收益：BlazePose full FP32 CPU（2.53 ms）比 NPU per-tensor XINT8（4.63 ms）更快。
+4. 因此 BlazePose 路线关闭；`--pose3d-provider auto/npu` 对 InstantHMR 直接回退 CPU FP32 并在结果 JSON 写入 `fallback_reason`，`--pose-provider auto` 与 `--face-provider auto` 提供 NPU 优先、异常自动回退 CPU 的统一封装（新增 `tests/test_cli_fallback.py`）。
+
 ### 4.6 横向对比总表
 
 **表 4-14 已实测配置对比**
@@ -429,7 +480,11 @@ $$
 | 配置 | 推理后端 | 吞吐 / 单帧延迟 | 身体 3D/旋转 | 关键精度/限制 | 状态 |
 |---|---|---|---|---|---|
 | YOLOv8n-pose 2D | NPU | 11.60 ms（随机 50 次均值）；摄像头端到端 29.8 fps | — | 4/4 人 IoU 0.953–0.985；弱目标分数下降 | **可用** |
-| FaceMesh 468 | CPU FP32 / XINT8 / NPU | 2.26 / 4.69 / 6.27 ms | — | CPU XINT8 均值 3.63 px；NPU 30.77 px | **CPU 可用，NPU 不可用** |
+| FaceMesh 468（原版） | CPU FP32 / XINT8 / 原版 NPU | 2.26 / 4.69 / 6.27 ms | — | CPU XINT8 均值 3.63 px；原版 NPU 30.77 px | **CPU 可用，原版 NPU 不可用** |
+| FaceMesh 468（`preluconv` 重写） | CPU XINT8 / NPU | 4.4 / 13.81 ms（NPU 中位 13.7） | — | NPU 6.51 px/p95 12.16/max 20.11；CPU 更快更准 | **NPU 可跑但慢约 6×，显式启用** |
+| BlazePose GHUM full 3D | CPU FP32 / CPU per-channel XINT8 / NPU per-tensor XINT8 | 2.53 / — / 4.63 ms（NPU） | 33 点 3D world landmarks，无根平移 | per-tensor NPU 50.70 px / 0.78 m；per-channel CPU 8.15 px / 0.18 m；per-channel NPU 379 MB、输出错误 | **不可用，路线关闭** |
+| MiDaS-Small 深度 | CPU FP32 / NPU XINT8 | 20.96 / 18.36 ms（中位 18.21） | 相对逆深度 256×256 | 相关 0.968（raw_check）/0.844（Adowa frame300）；未做 3D lifting | **NPU 可跑，研究储备未接入** |
+| NPU-first 自动回退封装 | NPU pose/face + CPU InstantHMR | 20 帧 Adowa `full_body_3d` 全通过；各 provider 摘要含 `fallback_reason` | 同现有 3D 求解器 | `--pose/face/pose3d-provider auto`；异常自动 CPU | **已接入 + 单测** |
 | 2.5D 基线（Kettlebell） | NPU 2D + CPU 2.5D | 34.13 fps（720p 含写视频）；pose 19.68 ms | Z=0，无旋转 | 466/526 full_body；标定后髋高 0.44–1.09 m | **固定机位基线** |
 | 3D 主线（Adowa，InstantHMR 默认） | NPU 2D + CPU InstantHMR FP32 | 13.85 fps（1080p 含写视频）；pose3d 48.26 ms，total 68.51 ms | 8 tracker + head 全 929 帧；yaw ±180° | 单目根 z 漂到 3.27 m；远距离小目标失效；权重 CC BY-NC | **当前主线** |
 | InstantHMR medium-commercial | CPU FP32 | 网络 34.3 ms + body 9.2 ms（顺序 50.2 ms；含预处理 52.4 ms） | 未接入 3D 求解器 | 相对默认骨架 0.1274 m；权重可商用（SAM License） | **商用 CPU 备选（未接入）** |
@@ -441,7 +496,7 @@ $$
 
 ### 4.7 正确性与回归测试
 
-- `xdna1-mocap` 最终单测：**40/40 通过**（`python -m unittest discover -s tests`），覆盖 2.5D 标定、全身门控、3D 预处理、旋转/原点/脚锁、主角筛选、OSC 编码等。
+- `xdna1-mocap` 最终单测：**44/44 通过**（`python -m unittest discover -s tests`），覆盖 2.5D 标定、全身门控、3D 预处理、旋转/原点/脚锁、主角筛选、OSC 编码、NPU-first/CPU 回退等。
 - 公开视频结果由 CLI 直接产出：`docs/data/adowa_3d_v3.json`、`docs/data/kettlebell_cal_summary.json`、`docs/data/adowa_3d_trace.json`。
 
 ---
@@ -454,7 +509,8 @@ $$
 
 1. **适合**：静态 batch=1、ops 简单的 CNN INT8 视觉模型（SESR、YOLOv8n-pose），输入按 Q 节点 scale/zp 正确预处理时，数值与 CPU XINT8 高度一致，延迟 2.9–11.6 ms，能显著降低 CPU 占用并避免 GPU 竞争。
 2. **不适合（当前 1.30.0/voe 1.9.0 + 4×4 overlay）**：
-   - 含 `PReLU`/`Expand` 的模型（Face Mesh）：图被切碎、跨 EP 量化误差累积，精度从 3.63 px 恶化到 30.77 px，速度还慢于 CPU。
+   - 含 `PReLU`/`Expand` 的模型（Face Mesh）：原图被切碎、跨 EP 量化误差累积，精度从 3.63 px 恶化到 30.77 px，速度还慢于 CPU。把 per-channel PReLU 代数重写为 depthwise Conv 后 NPU 可跑（6.51 px，13.81 ms），但仍比 CPU FP32（2.26 ms）慢约 6×。
+   - 权重动态范围大的 per-tensor PTQ 模型（BlazePose GHUM）：BN 折叠后单 Conv 张量 `maxabs/rms` 最高 73.6，per-tensor int8 权重单独就造成 119 px / 1.21 m 误差；即使权重保持 FP32，73 层 per-tensor uint8 激活仍造成 7.8–8.1 px / 0.16–0.22 m。per-channel 权重在 XDNA1 NPU 上被 Quark 拒绝或运行错误（379 MB xmodel、17.5 ms），残差/分组拆分无法突破激活量化地板。
    - 含注意力/MatMul 的 transformer 类模型（InstantHMR）：FP32 直送完全 CPU fallback；量化后即使编译出 xmodel，精度或运行（DPU timeout）不过关。
    - 大型模型（RTMW3D-X XINT8 xmodel 152.6 MB）：即使编译出 9 个 IPU 子图，运行时仍在首个 DPU 子图 30 s 超时；结合日志中 `matmul-fix` 不支持与 9 子图切分，需进一步拆分/降分辨率/换量化策略才能定位。
    - 其他已知约束（来自 `ignite-xdna` 决策记录）：batch>1 会静默只写 slot 0；每通道 weight scale 可能导致整图回退 CPU；head-cut 后 float 尾节点会让整图回退；transformer/attention 不在 1.x 运行时支持范围。
@@ -463,12 +519,12 @@ $$
 
 - InstantHMR 的 70 点 3D 输出依赖 `mhr_params`（204 维姿态参数）与 `cam_trans`（3 维根平移）的精细回归；Quark 默认 XINT8 把 LayerNorm、Softmax、MatMul、GELU/Erf、ReduceL2 等全部纳入量化，`mhr_params` 最大差 1.9–4.6、`cam_trans` 差 0.9–2.8 m。即使相对骨架误差有时仅 0.13 m，根平移与关节极值误差也会直接破坏 tracker 位置。
 - RTMW3D-X 采用 SimCC 坐标分类：2D 位置由 576/768 个 bin 的 argmax 决定，输出 logits 本身数值小（均值 max 约 0.68）且分布尖锐，8-bit 量化引入的噪声淹没了峰值差异，导致 argmax 跳变 76–165 crop px。即使只量化 Conv 或排除 MatMul，卷积特征量化误差仍足以破坏空间峰值，说明需要对 SimCC 尾部/特征层做更细粒度的混合精度保留，而不是简单全量化或粗粒度排除。
-- 这解释了为什么在 XDNA1 上“YOLOv8 2D 姿态先跑通”不等于“3D 姿态也能直接量化跑通”。
+- 这解释了为什么在 XDNA1 上“YOLOv8 2D 姿态先跑通”不等于“3D 姿态也能直接量化跑通”。BlazePose GHUM 进一步证明即使换成纯 CNN、无 transformer 的 3D 模型，XDNA1 当前仅支持 per-tensor 权重的限制仍会使 BN 折叠后的权重动态范围与 per-tensor 激活量化共同卡死精度；而 FP32 CPU（2.53 ms）反而比 NPU XINT8（4.63 ms）更快。
 
 ### 5.3 VRChat 应用层含义
 
 - 当前已验证配置在 1080p 视频上 13.85 fps（约 72 ms/帧），离 30 fps（33.3 ms）还有约 2 倍差距；瓶颈在 CPU 3D（pose3d ≈48 ms）。若必须上 30 fps，方向是降低 3D 输入分辨率/跳帧插值/更轻模型，或继续探索可用的 NPU 3D 路径。
-- 由于 3D 推理在 CPU、2D 在 NPU、面捕在 CPU，**GPU 完全留给 VRChat**，满足最初“不争 GPU”的核心诉求；代价是 CPU 单核/多核负载增加，长时间 30 fps 运行的温升与降频尚未系统测试。
+- 由于 3D 推理在 CPU、2D 在 NPU、面捕默认在 CPU，**GPU 完全留给 VRChat**，满足最初“不争 GPU”的核心诉求；代价是 CPU 单核/多核负载增加，长时间 30 fps 运行的温升与降频尚未系统测试。CLI 已实现 NPU-first 自动回退（`--pose/face/pose3d-provider auto`），在结果 JSON 中记录 `requested_provider`、实际 `provider` 与 `fallback_reason`，NPU 异常时自动退 CPU 而不中断 VRChat 输出；详细策略见 `docs/NPU_FIRST_POLICY.md`。
 - 3D 模式对人物像素高度有要求（本测试有效约 443–1002 px；远距离 43–169 px 小框失效），VRChat 常见 1.5–3 m 机位下应保证人物占画面高度足够，并优先使用固定/少动镜头。
 - 膝/肘旋转占位、脚部旋转有限、跳跃无法捕捉、单目根深度漂移是当前影响 VRChat 观感的主要问题，需要在后续迭代中补齐。
 
@@ -507,12 +563,14 @@ GitHub：`https://github.com/4prilrain/<repo>`。
 - `docs/data/kettlebell_cal_summary.json`：Kettlebell 2.5D 最终摘要。
 - `docs/data/instanthmr_summary.json`：InstantHMR 系列 16 帧量化精度与延迟汇总（便于核对正文表格）。
 - `docs/data/rtmw3d_quant_summary.json`：RTMW3D-X 各量化变体汇总。
+- `docs/data/blazepose_npu_summary.json`：BlazePose GHUM full 量化各方案（per-tensor/per-channel/权重裁剪/残差拆分/分组拆分）16 帧误差、延迟与产物尺寸汇总。
+- `docs/NPU_FIRST_POLICY.md`：NPU-first 组件分工、自动回退规则、BlazePose/FaceMesh/MiDaS 负结果与 CLI 验证记录。
 - `docs/figures/`：`fig1_pipeline.png`、`fig2_latency.png`、`fig3_quant_accuracy.png`、`fig4_adowa_trace.png`、`fig5_kettlebell_scale.png` 及 `generate_figures.py`（README 说明数据来源）。
 
 ### 7.3 本地脚本与日志（不在仓库）
 
-- 模型/量化脚本：`D:\RyzenAI-Test\ref\models3d\`（`eval_instanthmr_mc.py`、`eval_mc_xint8.py`、`eval_instanthmr_default.py`、`eval_rtmw3d_xint8.py`、`summarize_instanthmr.py`、`summarize_rtmw3d.py`、`quantize_instanthmr.py`、`quantize_rtmw3d*.py`、`test_rtmw3d*.py` 等）。
-- 日志：`D:\RyzenAI-Test\live\eval_*.log`、`quantize_*.log`、`rtmw3d_npu*.log`、`summarize_*.log`。
+- 模型/量化脚本：`D:\RyzenAI-Test\ref\models3d\`（`eval_instanthmr_mc.py`、`eval_mc_xint8.py`、`eval_instanthmr_default.py`、`eval_rtmw3d_xint8.py`、`summarize_instanthmr.py`、`summarize_rtmw3d.py`、`quantize_instanthmr.py`、`quantize_rtmw3d*.py`、`test_rtmw3d*.py` 等；BlazePose 相关 `blazepose\prep_blazepose.py`、`make_calib.py`、`quantize_blazepose*.py`、`sweep_clip.py`、`splitN_model.py`、`split_hybrid.py`、`split_channels.py`、`sim_weight_quant.py`、`sweep_exclude2.py`；FaceMesh 相关 `models_face\exp_face_*.py`；MiDaS 相关 `models3d\depth\quantize_midas.py`、`eval_midas.py`）。
+- 日志：`D:\RyzenAI-Test\live\eval_*.log`、`quantize_*.log`、`rtmw3d_npu*.log`、`summarize_*.log`、`blazepose_*.log`、`quantize_midas.log`、`midas_npu.log`。
 - 视频/抽帧：`D:\RyzenAI-Test\ref\videos\`，抽帧图 `D:\RyzenAI-Test\live\adowa_3d_contact.jpg`、`video_contact_kettlebell_cal.jpg` 等（不进入仓库）。
 
 ### 7.4 复现命令

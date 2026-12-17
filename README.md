@@ -81,6 +81,18 @@ python -m xdna1_mocap `
 - `--dry-run`：不开 UDP socket，只计算并输出 JSON 摘要。
 - `--no-trackers` / `--no-face-blob`：分别关闭 tracker 或面捕输出。
 - `--face-side 420 --face-center 640,420`：手动固定面部 ROI（自动 ROI 依赖 COCO 头部关键点；眼镜/远距离/遮挡时可手动覆盖）。
+
+### NPU-first 与自动回退（`auto`）
+
+三个推理组件均支持 `auto`：先尝试 NPU，任何构造/编译/运行异常都会打印原因并自动回退 CPU，结果 JSON 的 `pose` / `face` / `pose3d` 段记录 `requested_provider`、实际 `provider` 与 `fallback_reason`。
+
+| 参数 | NPU 可用条件 | 回退行为 |
+|---|---|---|
+| `--pose-provider auto` | 有 xclbin/驱动且模型能编译 | 异常时自动 CPU；YOLOv8n-pose NPU 11.6 ms 优于 CPU XINT8 42.5 ms |
+| `--face-provider auto` | 仅当模型名含 `preluconv`（`face_landmark_preluconv_xint8.onnx`） | 原版 PReLU 模型直接 CPU（NPU 误差 30.77 px）；preluconv NPU 13.8 ms、6.51 px，失败自动 CPU |
+| `--pose3d-provider auto` | InstantHMR 无可用 NPU 路径 | 直接 CPU FP32 并写入 `fallback_reason`，不做无效编译 |
+
+背景与量化实测见 [docs/NPU_FIRST_POLICY.md](docs/NPU_FIRST_POLICY.md)、[docs/data/blazepose_npu_summary.json](docs/data/blazepose_npu_summary.json) 与 [docs/EXPERIMENT_REPORT.md](docs/EXPERIMENT_REPORT.md) §4.5.4。面捕追求更快/更准时仍建议 `--face-provider cpu` + 原版模型。
 - `--smooth 0.5`：EMA 系数，1.0 关闭平滑。
 - 按 Ctrl+C 结束；`--frames N` 或 `--duration 秒` 可限时跑。
 
@@ -174,7 +186,7 @@ $env:PYTHONPATH = "$root\xdna1-mocap\src;$root\xdna1-pose;$root\facemesh-xint8;$
 python -m unittest discover -s tests -v
 ```
 
-40 个测试覆盖：几何表情映射（中性、单眼闭合、睁大、张嘴、微笑/皱眉、抬眉/压眉）、head yaw、全身/半身门控与米制坐标换算、水平运动保留（固定画面中心原点）、固定几何覆盖、`BodyCalibrator`（p90 躯干标定、过滤残缺身体）、OSC tracker/head/face 消息发送、校准帧门控、身体校准门控、人脸丢失复位、EMA 平滑、真实 UDP 回环解码；以及 3D 链路：InstantHMR 预处理/裁剪、面向相机的 identity 与脚底地面锚定、yaw 旋转与深度平移、foot lock 与抬脚释放、单帧翻转限速、根节点异常保持/重捕获、主角筛选与短时丢失保持、3D 流水线 OSC 输出与摘要统计。
+44 个测试覆盖：几何表情映射（中性、单眼闭合、睁大、张嘴、微笑/皱眉、抬眉/压眉）、head yaw、全身/半身门控与米制坐标换算、水平运动保留（固定画面中心原点）、固定几何覆盖、`BodyCalibrator`（p90 躯干标定、过滤残缺身体）、OSC tracker/head/face 消息发送、校准帧门控、身体校准门控、人脸丢失复位、EMA 平滑、真实 UDP 回环解码、CLI 的 NPU-first/CPU 自动回退；以及 3D 链路：InstantHMR 预处理/裁剪、面向相机的 identity 与脚底地面锚定、yaw 旋转与深度平移、foot lock 与抬脚释放、单帧翻转限速、根节点异常保持/重捕获、主角筛选与短时丢失保持、3D 流水线 OSC 输出与摘要统计。
 
 ## 目录
 
