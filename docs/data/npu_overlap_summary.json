@@ -45,6 +45,30 @@
     "pose_detect_ratio": 1.0,
     "face_detect_ratio": 0.0108
   },
+  "camera_realtime_tests_2026_12_18": {
+    "setup": "1280x720@30fps camera, 100 frames, --warmup 3 --dry-run, user seated at desk (head+shoulders framing), auto providers: NPU pose + NPU FaceMesh preluconv + CPU InstantHMR, --face-calib 20",
+    "note": "Camera A/B with pose3d forced is only a latency/scheduling benchmark on head+shoulders framing; 3D tracker geometry is not anatomically meaningful for seated framing and was not sent. Realistic head_only run omits pose3d.",
+    "camera_3d_latency_ab": {
+      "serial": {"frames": 100, "elapsed_s": 9.162, "fps": 10.91, "timings_ms_median": {"face": 15.457, "pose": 20.107, "pose3d": 51.91, "solve": 53.925, "send": 0.0, "total": 89.917}, "pose_provider": "npu", "face_provider": "npu", "pose3d_provider": "cpu", "tracker_modes": {"full_body_3d": 100}},
+      "overlap_npu": {"frames": 100, "elapsed_s": 5.769, "fps": 17.33, "timings_ms_median": {"face": 16.086, "pose": 23.856, "pose3d": 53.184, "solve": 55.322, "send": 0.0, "total": 55.57}, "pose_provider": "npu", "face_provider": "npu", "pose3d_provider": "cpu", "tracker_modes": {"full_body_3d": 100}},
+      "speedup_fps": 1.59,
+      "fallback_reason": {"pose": null, "face": null, "pose3d": "InstantHMR has no validated NPU path: FP16/FP32 fall back to CPU and XINT8 degrades joints_cam MAE to ~0.93 m; using CPU FP32"}
+    },
+    "head_only_overlap_npu": {
+      "frames": 100,
+      "elapsed_s": 3.453,
+      "fps": 28.96,
+      "tracker_modes": {"head_only": 100},
+      "timings_ms_median": {"face": 15.48, "pose": 17.449, "solve": 0.059, "send": 0.0, "total": 0.492},
+      "pose_provider": "npu",
+      "face_provider": "npu",
+      "pose3d_enabled": false,
+      "face_detect_ratio": 0.71,
+      "calibration_progress": [20, 20],
+      "fallback_reason": {"pose": null, "face": null},
+      "note": "At 1280x720@30 camera limit; overlap flag is harmless in head_only (worker and main stages both short), 100/100 head_only."
+    }
+  },
   "notes": [
     "Serial baseline for the 929-frame run was 13.85 fps / 68.51 ms total in the earlier Experiment Report; the controlled 120-frame A/B above isolates the overlap scheduling effect with identical providers.",
     "In --overlap-npu mode, 'pose'/'face' timings are measured on the worker thread while main-thread 'total' covers face expression/calibration + CPU 3D + solver + OSC; wall-clock throughput is authoritative.",

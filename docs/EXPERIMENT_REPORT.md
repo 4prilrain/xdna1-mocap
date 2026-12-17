@@ -488,6 +488,11 @@ $$
 - 全片 929 帧 `--overlap-npu`：**50.734 s / 18.31 fps**，929/929 `full_body_3d`；主线程 total 中位 51.06 ms（pose3d 48.95 ms），pose 中位 21.97 ms、face 中位 15.30 ms 被并行隐藏。串行 929 帧基线为 13.85 fps / 68.51 ms。
 - 说明：`--overlap-npu` 模式下 `pose`/`face` 计时来自 worker 线程，`total` 为主线程阶段耗时，吞吐以墙钟 `fps` 为准；Adowa 为远景舞蹈，人脸检出率仅约 1%，但重叠机制与是否检出人脸无关。数据见 `docs/data/npu_overlap_summary.json`。
 
+**摄像头实时补充（2026-12-18，1280×720@30fps，100 帧，用户坐姿头肩构图，NPU pose + NPU preluconv FaceMesh + CPU InstantHMR，`--dry-run`）**
+
+- 为测量 3D 重叠调度而强制加载 InstantHMR（`--pose3d-model ...`）：串行 **10.91 fps**（9.162 s，total 中位 89.92 ms）→ `--overlap-npu` **17.33 fps**（5.769 s，total 中位 55.57 ms，**1.59×**）；三段 provider 均符合策略（pose=npu、face=npu、pose3d=cpu 带 `fallback_reason`），无 NPU 回退。
+- 注意：当前是头肩构图，强制 3D 时 `full_body_3d` 的 tracker 几何不具备解剖意义，仅用于调度延迟基准且未发送 OSC；实际当前场景应不加载 `--pose3d-model`。去掉 `--pose3d-model` 的真实运行（`--overlap-npu`，auto provider）为 **28.96 fps**（100 帧 3.453 s，受 30 fps 摄像头上限约束），**100/100 `head_only`**，face 校准 20/20、检出率 71%，pose/face 均为 NPU 且无回退；主线程 total 中位 0.49 ms。抽帧预览显示 468 点面网与骨架标注贴合正常（预览图 `D:\RyzenAI-Test\live\camera_overlap_headonly.jpg`，不入库）。
+
 ### 4.6 横向对比总表
 
 **表 4-14 已实测配置对比**
