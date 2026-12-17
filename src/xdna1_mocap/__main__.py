@@ -1,0 +1,345 @@
+"""CLI: camera -> XDNA1 pose + CPU face mesh -> VRChat OSC (trackers + face blob).
+
+Examples
+--------
+Offline image smoke test::
+
+    python -m xdna1_mocap --image bus.jpg \\
+        --pose-model yolov8n-pose_cut_xint8.onnx --pose-provider npu \\
+        --xclbin 4x4_genuine.xclbin --cache-dir cache_pose --out preview.jpg
+
+Live webcam to VRChat (127.0.0.1:9000)::
+
+    python -m xdna1_mocap --camera 0 \\
+        --pose-model yolov8n-pose_cut_xint8.onnx --pose-provider npu \\
+        --xclbin 4x4_genuine.xclbin --cache-dir cache_pose \\
+        --face-model face_landmark_barracuda.onnx --face-provider cpu \\
+        --face-calib 30 --out preview.jpg
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import statistics
+import sys
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from vrc_osc import OscClient
+
+from .pipeline import FrameResult, MocapPipeline, PipelineConfig, annotate_frame
+
+
+def _parse_center(value: str | None) -> tuple[float, float] | None:
+    if not value:
+        return None
+    parts = [p.strip() for p in value.split(",")]
+    if len(parts) != 2:
+        raise argparse.ArgumentTypeError("--face-center must be 'cx,cy'")
+    return float(parts[0]), float(parts[1])
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="xdna1_mocap",
+        description="XDNA1 NPU pose + CPU face mesh -> VRChat OSC trackers and face blob",
+    )
+    p.add_argument("--pose-model", help="head-cut XINT8 YOLOv8n-pose ONNX")
+    p.add_argument("--pose-provider", choices=["npu", "cpu"], default="npu")
+    p.add_argument("--xclbin", help="Phoenix 4x4 xclbin (NPU only)")
+    p.add_argument("--cache-dir", help="VitisAI compilation cache dir (NPU only)")
+    p.add_argument("--pose-cache-key", default="xdna1_pose_v1")
+    p.add_argument("--pose-conf", type=float, default=0.35)
+    p.add_argument("--no-pose", action="store_true")
+
+    p.add_argument("--face-model", help="MediaPipe face_landmark ONNX (FP32 recommended)")
+    p.add_argument("--face-provider", choices=["cpu", "npu"], default="cpu")
+    p.add_argument("--face-cache-dir", default=None)
+    p.add_argument("--face-side", type=float, default=None, help="override square crop side (px)")
+    p.add_argument("--face-center", default=None, help="override crop center 'cx,cy' (px)")
+    p.add_argument("--face-presence-min", type=float, default=10.0)
+    p.add_argument("--face-calib", type=int, default=0, help="neutral calibration frames (e.g. 30)")
+    p.add_argument("--yaw-offset", type=float, default=0.0, help="manual head yaw offset in degrees")
+    p.add_argument("--no-face", action="store_true")
+
+    p.add_argument("--no-trackers", action="store_true", help="do not send OSC trackers")
+    p.add_argument("--no-face-blob", action="store_true", help="do not send /tracking/face/v1")
+    p.add_argument("--user-height", type=float, default=1.75, help="metres, for full-body scale")
+    p.add_argument("--mirror", action="store_true", help="flip left/right interpretation")
+    p.add_argument("--smooth", type=float, default=0.5, help="EMA alpha (1=off)")
+
+    p.add_argument("--osc-host", default="127.0.0.1")
+    p.add_argument("--osc-port", type=int, default=9000)
+    p.add_argument("--dry-run", action="store_true", help="compute and print without creating UDP socket")
+
+    p.add_argument("--image", help="run one offline image instead of the camera")
+    p.add_argument("--camera", type=int, default=0)
+    p.add_argument("--width", type=int, default=1280)
+    p.add_argument("--height", type=int, default=720)
+    p.add_argument("--fps", type=int, default=30)
+    p.add_argument("--frames", type=int, default=0, help="stop after N frames (0=until duration/Ctrl+C)")
+    p.add_argument("--duration", type=float, default=0.0, help="stop after N seconds (0=until frames/Ctrl+C)")
+    p.add_argument("--warmup", type=int, default=3)
+    p.add_argument("--out", help="write annotated preview image here")
+    return p
+
+
+def _median_dict(samples: list[dict[str, float]]) -> dict[str, float]:
+    if not samples:
+        return {}
+    keys = sorted({k for row in samples for k in row})
+    out = {}
+    for k in keys:
+        vals = [row[k] for row in samples if k in row]
+        out[k] = round(float(statistics.median(vals)), 3)
+    return out
+
+
+def _summarize(
+    results: list[FrameResult],
+    *,
+    elapsed_s: float,
+    camera_info: dict,
+    pose_info: dict,
+    face_info: dict,
+    osc_info: dict,
+    preview_path: str | None,
+) -> dict:
+    n = len(results)
+    mode_counts: dict[str, int] = {}
+    pose_scores: list[float] = []
+    face_present = 0
+    face_presences: list[float] = []
+    last_expr: dict[str, float] = {}
+    calib_progress = (0, 0)
+    for r in results:
+        if r.tracker_solution is not None:
+            mode = r.tracker_solution.mode
+            mode_counts[mode] = mode_counts.get(mode, 0) + 1
+        pose_scores.append(r.pose_score)
+        if r.face_result is not None:
+            face_presences.append(float(r.face_result.presence))
+            if r.expressions is not None:
+                face_present += 1
+                last_expr = r.expressions
+        if r.calibrating:
+            calib_progress = r.calibration_progress
+    last = results[-1] if results else None
+    summary = {
+        "frames": n,
+        "elapsed_s": round(elapsed_s, 3),
+        "fps": round(n / max(elapsed_s, 1e-9), 2),
+        "camera": camera_info,
+        "pose": pose_info,
+        "face": face_info,
+        "osc": osc_info,
+        "tracker_modes": mode_counts,
+        "pose_score_mean": round(float(np.mean(pose_scores)), 4) if pose_scores else None,
+        "pose_detect_ratio": round(sum(1 for s in pose_scores if s > 0) / n, 4) if n else None,
+        "face_detect_ratio": round(face_present / n, 4) if n else None,
+        "face_presence_mean": round(float(np.mean(face_presences)), 3) if face_presences else None,
+        "timings_ms_median": _median_dict([r.timings_ms for r in results]),
+        "last_expressions": last_expr,
+        "calibration_progress": list(calib_progress),
+        "last_tracker": last.tracker_solution.to_dict() if last and last.tracker_solution else None,
+        "preview": preview_path,
+    }
+    return summary
+
+
+def _make_pipeline(args: argparse.Namespace, osc: OscClient | None, pose, face) -> MocapPipeline:
+    cfg = PipelineConfig(
+        enable_trackers=not args.no_trackers,
+        enable_face_blob=not args.no_face_blob,
+        user_height_m=args.user_height,
+        mirror=args.mirror,
+        face_center_override=_parse_center(args.face_center),
+        face_side_override=args.face_side,
+        face_presence_min=args.face_presence_min,
+        face_calib_frames=args.face_calib,
+        yaw_offset_deg=args.yaw_offset,
+        smooth_alpha=args.smooth,
+    )
+    return MocapPipeline(pose_estimator=pose, face_estimator=face, osc=osc, config=cfg)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+
+    pose = None
+    face = None
+    pose_info: dict = {"enabled": False}
+    face_info: dict = {"enabled": False}
+
+    if args.pose_model and not args.no_pose:
+        from xdna1_pose import PoseEstimator
+
+        t0 = time.perf_counter()
+        pose = PoseEstimator(
+            args.pose_model,
+            provider=args.pose_provider,
+            xclbin=args.xclbin,
+            cache_dir=args.cache_dir,
+            cache_key=args.pose_cache_key,
+            conf_thres=args.pose_conf,
+        )
+        warm = pose.warmup(2)
+        pose_info = {
+            "enabled": True,
+            "model": str(Path(args.pose_model)),
+            "provider": pose.provider,
+            "load_s": round(time.perf_counter() - t0, 3),
+            "warmup_ms": round(warm, 3),
+        }
+    if args.face_model and not args.no_face:
+        from facemesh_xint8 import FaceMesh
+
+        t0 = time.perf_counter()
+        face = FaceMesh(
+            args.face_model,
+            provider=args.face_provider,
+            xclbin=args.xclbin,
+            cache_dir=args.face_cache_dir or args.cache_dir,
+            cache_key="facemesh_xint8_v1",
+        )
+        warm = face.warmup(2)
+        face_info = {
+            "enabled": True,
+            "model": str(Path(args.face_model)),
+            "provider": face.provider,
+            "load_s": round(time.perf_counter() - t0, 3),
+            "warmup_ms": round(warm, 3),
+        }
+    if pose is None and face is None:
+        parser.error("at least one of --pose-model / --face-model is required (without --no-*)")
+
+    osc: OscClient | None = None
+    if not args.dry_run:
+        osc = OscClient(args.osc_host, args.osc_port)
+    pipeline = _make_pipeline(args, osc, pose, face)
+
+    # ---------------- offline image mode ----------------
+    if args.image:
+        img = cv2.imread(args.image)
+        if img is None:
+            print(f"error: cannot read image {args.image}", file=sys.stderr)
+            return 2
+        t0 = time.perf_counter()
+        result = pipeline.process_frame(img)
+        elapsed = time.perf_counter() - t0
+        preview_path = None
+        if args.out:
+            out = Path(args.out)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            ann = annotate_frame(img, result, extra_text=f"{img.shape[1]}x{img.shape[0]}")
+            cv2.imwrite(str(out), ann)
+            preview_path = str(out.resolve())
+        summary = _summarize(
+            [result],
+            elapsed_s=elapsed,
+            camera_info={"mode": "image", "path": str(Path(args.image))},
+            pose_info=pose_info,
+            face_info=face_info,
+            osc_info={
+                "dry_run": args.dry_run,
+                "host": args.osc_host,
+                "port": args.osc_port,
+                "sent_messages": result.sent_messages,
+            },
+            preview_path=preview_path,
+        )
+        summary["image_shape"] = list(img.shape)
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        if osc is not None:
+            osc.close()
+        return 0
+
+    # ---------------- camera mode ----------------
+    if sys.platform.startswith("win"):
+        cap = cv2.VideoCapture(args.camera, cv2.CAP_DSHOW)
+    else:
+        cap = cv2.VideoCapture(args.camera)
+    if not cap.isOpened():
+        print(f"error: cannot open camera {args.camera}", file=sys.stderr)
+        return 2
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, args.width)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, args.height)
+    cap.set(cv2.CAP_PROP_FPS, args.fps)
+    for _ in range(max(0, args.warmup)):
+        cap.read()
+    cam_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    cam_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    cam_fps = float(cap.get(cv2.CAP_PROP_FPS))
+    camera_info = {"mode": "camera", "index": args.camera, "width": cam_w, "height": cam_h, "reported_fps": cam_fps}
+
+    results: list[FrameResult] = []
+    last_frame: np.ndarray | None = None
+    last_annotated: np.ndarray | None = None
+    t_start = time.perf_counter()
+    fails = 0
+    try:
+        while True:
+            if args.frames and len(results) >= args.frames:
+                break
+            if args.duration and (time.perf_counter() - t_start) >= args.duration:
+                break
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                fails += 1
+                if fails > 10:
+                    print("error: camera read failed repeatedly", file=sys.stderr)
+                    break
+                continue
+            fails = 0
+            res = pipeline.process_frame(frame)
+            results.append(res)
+            last_frame = frame
+            if args.frames == 0 and args.duration == 0 and (len(results) % 30 == 0):
+                print(
+                    f"frame={len(results)} mode={res.tracker_solution.mode if res.tracker_solution else 'none'} "
+                    f"total_ms={res.timings_ms.get('total', 0):.1f}",
+                    file=sys.stderr,
+                )
+            if args.frames and len(results) >= args.frames:
+                break
+    except KeyboardInterrupt:
+        pass
+    finally:
+        elapsed = time.perf_counter() - t_start
+        cap.release()
+
+    preview_path = None
+    if args.out and last_frame is not None:
+        out = Path(args.out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        last_res = results[-1]
+        ann = annotate_frame(last_frame, last_res, extra_text=f"fps={len(results) / max(elapsed, 1e-9):.1f}")
+        cv2.imwrite(str(out), ann)
+        preview_path = str(out.resolve())
+
+    summary = _summarize(
+        results,
+        elapsed_s=elapsed,
+        camera_info=camera_info,
+        pose_info=pose_info,
+        face_info=face_info,
+        osc_info={
+            "dry_run": args.dry_run,
+            "host": args.osc_host,
+            "port": args.osc_port,
+            "sent_messages": sum(r.sent_messages for r in results),
+        },
+        preview_path=preview_path,
+    )
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    if osc is not None:
+        osc.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

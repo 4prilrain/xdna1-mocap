@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "xdna1-mocap"
+version = "0.1.0"
+description = "VRChat mocap closed loop: XDNA1 pose + CPU face mesh -> OSC trackers and native /tracking/face/v1"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+dependencies = [
+  "numpy",
+  "opencv-python",
+  "vrc-osc-bridge",
+  "xdna1-pose",
+  "facemesh-xint8",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-dir]
+"" = "src"

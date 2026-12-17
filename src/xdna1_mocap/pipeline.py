@@ -1,0 +1,295 @@
+"""End-to-end per-frame pipeline: pose -> trackers + face -> expressions -> OSC."""
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+import cv2
+import numpy as np
+
+from vrc_osc import OscClient, TrackerPose, send_trackers
+
+from .expressions import ExpressionMapper, estimate_head_yaw, raw_metrics
+from .trackers import TrackerCalibration, TrackerSolution, solve_trackers
+
+__all__ = ["PipelineConfig", "FrameResult", "MocapPipeline", "annotate_frame"]
+
+
+@dataclass
+class PipelineConfig:
+    enable_trackers: bool = True
+    enable_face_blob: bool = True
+    user_height_m: float = 1.75
+    mirror: bool = False
+    # Face ROI heuristic from COCO head keypoints (pixels):
+    face_side_eye_factor: float = 3.0
+    face_side_ear_factor: float = 1.25
+    face_side_min: float = 160.0
+    face_side_frac_max: float = 0.95
+    face_center_override: tuple[float, float] | None = None
+    face_side_override: float | None = None
+    face_presence_min: float = 10.0
+    face_calib_frames: int = 0
+    yaw_offset_deg: float = 0.0
+    smooth_alpha: float = 0.5  # 1.0 = no smoothing, lower = smoother/slower
+
+
+@dataclass
+class FrameResult:
+    timestamp: float
+    timings_ms: dict[str, float] = field(default_factory=dict)
+    pose_score: float = 0.0
+    detection: Any = None
+    tracker_solution: TrackerSolution | None = None
+    face_result: Any = None
+    face_center_side: tuple[float, float, float] | None = None
+    expressions: dict[str, float] | None = None
+    face_payload_len: int = 0
+    sent_messages: int = 0
+    calibrating: bool = False
+    calibration_progress: tuple[int, int] = (0, 0)
+    reasons: list[str] = field(default_factory=list)
+
+
+class MocapPipeline:
+    """Combines injected pose/face estimators with the tracker solver and OSC output.
+
+    ``pose_estimator`` must have ``predict(frame_bgr)`` -> list of detections with
+    ``xyxy``, ``score``, ``keypoints`` (17,3); ``face_estimator`` must have
+    ``detect(frame_bgr, center=..., side=...)`` -> object with ``presence`` and
+    ``points_frame`` (468,3). Passing ``osc=None`` runs everything without sending.
+    """
+
+    def __init__(
+        self,
+        pose_estimator: Any = None,
+        face_estimator: Any = None,
+        osc: OscClient | None = None,
+        config: PipelineConfig | None = None,
+        tracker_calibration: TrackerCalibration | None = None,
+        mapper: ExpressionMapper | None = None,
+    ):
+        self.pose = pose_estimator
+        self.face = face_estimator
+        self.osc = osc
+        self.config = config or PipelineConfig()
+        self.tracker_calibration = tracker_calibration or TrackerCalibration(
+            user_height_m=self.config.user_height_m
+        )
+        self.mapper = mapper or ExpressionMapper()
+        self._calib_samples: list[dict[str, float]] = []
+        self._yaw_samples: list[float] = []
+        self._calib_ready = self.config.face_calib_frames <= 0
+        self._yaw_offset = float(self.config.yaw_offset_deg)
+        self._prev_expr: dict[str, float] = {}
+        self._prev_yaw: float | None = None
+        self._face_lost_sent = False
+
+    # ------------------------------------------------------------------ helpers
+    def _face_roi(self, frame_shape: tuple[int, ...], det: Any) -> tuple[float, float, float]:
+        cfg = self.config
+        height, width = int(frame_shape[0]), int(frame_shape[1])
+        center: tuple[float, float] | None = None
+        side: float | None = None
+
+        if det is not None:
+            try:
+                k = np.asarray(det.keypoints, dtype=np.float32)
+            except AttributeError:
+                k = np.zeros((0, 3), np.float32)
+            if k.shape[0] >= 5:
+                vis_idx = [i for i in (0, 1, 2, 3, 4) if k[i, 2] >= 0.4]
+                if vis_idx:
+                    pts = k[vis_idx, :2]
+                    center = (float(pts[:, 0].mean()), float(pts[:, 1].mean()))
+                    eye_dist = 0.0
+                    if min(k[1, 2], k[2, 2]) >= 0.4:
+                        eye_dist = float(np.linalg.norm(k[1, :2] - k[2, :2]))
+                    ear_dist = 0.0
+                    if min(k[3, 2], k[4, 2]) >= 0.4:
+                        ear_dist = float(np.linalg.norm(k[3, :2] - k[4, :2]))
+                    side = max(
+                        cfg.face_side_eye_factor * eye_dist,
+                        cfg.face_side_ear_factor * ear_dist,
+                        cfg.face_side_min,
+                    )
+
+        if cfg.face_center_override is not None:
+            center = (float(cfg.face_center_override[0]), float(cfg.face_center_override[1]))
+        if cfg.face_side_override is not None:
+            side = float(cfg.face_side_override)
+        if center is None:
+            center = (width * 0.5, height * 0.5)
+        if side is None:
+            side = min(height, width) * 0.6
+        max_side = min(height, width) * cfg.face_side_frac_max
+        side = float(min(max(side, cfg.face_side_min), max(max_side, cfg.face_side_min)))
+        return center[0], center[1], side
+
+    def _smooth_expressions(self, raw: dict[str, float]) -> dict[str, float]:
+        alpha = float(self.config.smooth_alpha)
+        alpha = 0.0 if alpha < 0 else 1.0 if alpha > 1 else alpha
+        out: dict[str, float] = {}
+        for key, value in raw.items():
+            prev = self._prev_expr.get(key, value)
+            out[key] = round(alpha * float(value) + (1.0 - alpha) * float(prev), 4)
+        self._prev_expr = dict(out)
+        return out
+
+    def _smooth_yaw(self, yaw: float) -> float:
+        alpha = float(self.config.smooth_alpha)
+        alpha = 0.0 if alpha < 0 else 1.0 if alpha > 1 else alpha
+        if self._prev_yaw is None:
+            self._prev_yaw = float(yaw)
+        else:
+            self._prev_yaw = alpha * float(yaw) + (1.0 - alpha) * self._prev_yaw
+        return float(self._prev_yaw)
+
+    # ------------------------------------------------------------------ main
+    def process_frame(self, frame_bgr: np.ndarray) -> FrameResult:
+        cfg = self.config
+        result = FrameResult(timestamp=time.time())
+        t_start = time.perf_counter()
+
+        # 1) Pose
+        det = None
+        t0 = time.perf_counter()
+        if self.pose is not None:
+            dets = self.pose.predict(frame_bgr) or []
+            if dets:
+                det = max(dets, key=lambda d: float(getattr(d, "score", 0.0)))
+                result.pose_score = float(getattr(det, "score", 0.0))
+        result.timings_ms["pose"] = (time.perf_counter() - t0) * 1000.0
+        result.detection = det
+
+        # 2) Face
+        face_yaw: float | None = None
+        t0 = time.perf_counter()
+        if self.face is not None:
+            cx, cy, side = self._face_roi(frame_bgr.shape, det)
+            result.face_center_side = (cx, cy, side)
+            face_res = self.face.detect(frame_bgr, center=(cx, cy), side=side)
+            result.face_result = face_res
+            if float(face_res.presence) >= cfg.face_presence_min:
+                pts = np.asarray(face_res.points_frame, dtype=np.float32)
+                raw_yaw = estimate_head_yaw(pts, mirror=cfg.mirror)
+                if not self._calib_ready:
+                    try:
+                        self._calib_samples.append(raw_metrics(pts, mirror=cfg.mirror))
+                    except ValueError as exc:
+                        result.reasons.append(f"face metrics: {exc}")
+                    self._yaw_samples.append(raw_yaw)
+                    result.calibrating = True
+                    result.calibration_progress = (len(self._calib_samples), cfg.face_calib_frames)
+                    if len(self._calib_samples) >= cfg.face_calib_frames:
+                        self.mapper.calibrate_from_samples(self._calib_samples)
+                        self._yaw_offset = float(np.median(self._yaw_samples))
+                        self._calib_ready = True
+                        # This frame was still a calibration frame (no blob sent);
+                        # expression output starts on the next frame.
+                else:
+                    face_yaw = self._smooth_yaw(
+                        float(np.clip(raw_yaw - self._yaw_offset, -65.0, 65.0))
+                    )
+                    raw_expr = self.mapper.map(pts, mirror=cfg.mirror)
+                    result.expressions = self._smooth_expressions(raw_expr)
+                    result.face_payload_len = 102
+            else:
+                result.reasons.append(f"face presence {float(face_res.presence):.1f} < {cfg.face_presence_min}")
+        result.timings_ms["face"] = (time.perf_counter() - t0) * 1000.0
+
+        # 3) Tracker solve
+        t0 = time.perf_counter()
+        if det is not None:
+            solution = solve_trackers(
+                det,
+                frame_bgr.shape,
+                calibration=self.tracker_calibration,
+                head_yaw_deg=face_yaw,
+                mirror=cfg.mirror,
+            )
+        elif face_yaw is not None:
+            solution = TrackerSolution(
+                poses={},
+                head=TrackerPose(position=(0.0, 0.0, 0.0), rotation=(0.0, face_yaw, 0.0)),
+                head_has_position=False,
+                mode="head_only",
+                reasons=["no pose detection; using face yaw"],
+            )
+        else:
+            solution = TrackerSolution(mode="none", reasons=["no pose or face available"])
+        result.tracker_solution = solution
+        result.timings_ms["solve"] = (time.perf_counter() - t0) * 1000.0
+
+        # 4) OSC output
+        t0 = time.perf_counter()
+        if self.osc is not None:
+            result.sent_messages += self._send_osc(result, solution)
+        result.timings_ms["send"] = (time.perf_counter() - t0) * 1000.0
+        result.timings_ms["total"] = (time.perf_counter() - t_start) * 1000.0
+        return result
+
+    def _send_osc(self, result: FrameResult, solution: TrackerSolution) -> int:
+        cfg = self.config
+        osc = self.osc
+        assert osc is not None
+        sent = 0
+        if cfg.enable_trackers:
+            if solution.poses:
+                head_arg = solution.head if solution.head_has_position else None
+                send_trackers(osc, solution.poses, head=head_arg)
+                sent += len(solution.poses) * 2 + (2 if head_arg is not None else 0)
+                if solution.head is not None and not solution.head_has_position:
+                    osc.send("/tracking/trackers/head/rotation", 0.0, float(solution.head.rotation[1]), 0.0)
+                    sent += 1
+            elif solution.head is not None and solution.head_has_position:
+                send_trackers(osc, {}, head=solution.head)
+                sent += 2
+            elif solution.head is not None:
+                osc.send("/tracking/trackers/head/rotation", 0.0, float(solution.head.rotation[1]), 0.0)
+                sent += 1
+
+        if cfg.enable_face_blob:
+            if result.expressions is not None:
+                osc.send_face(result.expressions)
+                result.face_payload_len = 102
+                sent += 1
+                self._face_lost_sent = False
+            elif not result.calibrating and result.face_result is not None and not self._face_lost_sent:
+                # Face lost after having been active: send a neutral 102-byte blob once.
+                osc.send_face({})
+                sent += 1
+                self._face_lost_sent = True
+        return sent
+
+
+def annotate_frame(frame_bgr: np.ndarray, result: FrameResult, extra_text: str | None = None) -> np.ndarray:
+    """Draw pose, face landmarks and a compact HUD for preview images."""
+    from facemesh_xint8 import annotate_landmarks
+    from xdna1_pose import annotate
+
+    vis = frame_bgr.copy()
+    if result.detection is not None:
+        vis = annotate(vis, [result.detection], copy=False)
+    if result.face_result is not None:
+        vis = annotate_landmarks(vis, result.face_result, color=(0, 255, 0), copy=False)
+    lines = []
+    sol = result.tracker_solution
+    lines.append(f"mode={sol.mode if sol else 'none'} sent={result.sent_messages}")
+    if sol is not None and sol.head is not None:
+        lines.append(f"head_yaw={sol.head.rotation[1]:.1f}deg")
+    if result.face_result is not None:
+        lines.append(f"face_presence={result.face_result.presence:.1f}")
+    if result.calibrating:
+        lines.append(f"face calibrating {result.calibration_progress[0]}/{result.calibration_progress[1]}")
+    if result.expressions:
+        top = sorted(result.expressions.items(), key=lambda kv: -kv[1])[:3]
+        lines.append(" ".join(f"{k}={v:.2f}" for k, v in top))
+    if extra_text:
+        lines.append(extra_text)
+    for i, line in enumerate(lines):
+        y = 24 + i * 22
+        cv2.putText(vis, line, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 0), 3, cv2.LINE_AA)
+        cv2.putText(vis, line, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1, cv2.LINE_AA)
+    return vis
