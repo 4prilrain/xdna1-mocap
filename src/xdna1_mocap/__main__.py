@@ -28,7 +28,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from vrc_osc import OscClient
+from vrc_osc import OscClient, TRACKER_ROLES
 
 from .pipeline import FrameResult, MocapPipeline, PipelineConfig, annotate_frame
 
@@ -63,6 +63,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--face-presence-min", type=float, default=10.0)
     p.add_argument("--face-calib", type=int, default=0, help="neutral calibration frames (e.g. 30)")
     p.add_argument("--yaw-offset", type=float, default=0.0, help="manual head yaw offset in degrees")
+    p.add_argument("--body-calib", type=int, default=0, help="full-body calibration window in frames (e.g. 60 ≈ 2s; 0 = per-frame bbox scale)")
     p.add_argument("--no-face", action="store_true")
 
     p.add_argument("--no-trackers", action="store_true", help="do not send OSC trackers")
@@ -76,14 +77,16 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dry-run", action="store_true", help="compute and print without creating UDP socket")
 
     p.add_argument("--image", help="run one offline image instead of the camera")
+    p.add_argument("--video", help="process an offline video file (e.g. webm/mp4) instead of the camera")
     p.add_argument("--camera", type=int, default=0)
     p.add_argument("--width", type=int, default=1280)
     p.add_argument("--height", type=int, default=720)
     p.add_argument("--fps", type=int, default=30)
-    p.add_argument("--frames", type=int, default=0, help="stop after N frames (0=until duration/Ctrl+C)")
-    p.add_argument("--duration", type=float, default=0.0, help="stop after N seconds (0=until frames/Ctrl+C)")
+    p.add_argument("--frames", type=int, default=0, help="stop after N frames (0=until duration/Ctrl+C; video 0=all)")
+    p.add_argument("--duration", type=float, default=0.0, help="stop after N wall seconds (0=until frames/Ctrl+C)")
     p.add_argument("--warmup", type=int, default=3)
     p.add_argument("--out", help="write annotated preview image here")
+    p.add_argument("--out-video", help="write an annotated video here (video/camera mode, mp4v)")
     return p
 
 
@@ -96,6 +99,31 @@ def _median_dict(samples: list[dict[str, float]]) -> dict[str, float]:
         vals = [row[k] for row in samples if k in row]
         out[k] = round(float(statistics.median(vals)), 3)
     return out
+
+
+def _tracker_stats(results: list[FrameResult]) -> tuple[dict[str, int], dict[str, dict[str, list[float]]]]:
+    coverage: dict[str, int] = {}
+    ranges: dict[str, dict[str, list[float]]] = {}
+    for r in results:
+        sol = r.tracker_solution
+        if sol is None:
+            continue
+        for tid, pose in sol.poses.items():
+            key = f"{tid}:{TRACKER_ROLES.get(tid, tid)}"
+            coverage[key] = coverage.get(key, 0) + 1
+            rng = ranges.setdefault(key, {"x": [1e9, -1e9], "y": [1e9, -1e9], "z": [1e9, -1e9]})
+            for axis, val in zip(("x", "y", "z"), pose.position):
+                rng[axis][0] = min(rng[axis][0], float(val))
+                rng[axis][1] = max(rng[axis][1], float(val))
+        if sol.head is not None:
+            coverage["head_rotation"] = coverage.get("head_rotation", 0) + 1
+            if sol.head_has_position:
+                coverage["head_position"] = coverage.get("head_position", 0) + 1
+    rounded = {
+        key: {axis: [round(v[0], 4), round(v[1], 4)] for axis, v in rng.items()}
+        for key, rng in ranges.items()
+    }
+    return coverage, rounded
 
 
 def _summarize(
@@ -115,6 +143,8 @@ def _summarize(
     face_presences: list[float] = []
     last_expr: dict[str, float] = {}
     calib_progress = (0, 0)
+    body_progress = (0, 0)
+    body_geometry = None
     for r in results:
         if r.tracker_solution is not None:
             mode = r.tracker_solution.mode
@@ -127,7 +157,12 @@ def _summarize(
                 last_expr = r.expressions
         if r.calibrating:
             calib_progress = r.calibration_progress
+        if r.body_calibrating:
+            body_progress = r.body_calibration_progress
+        if r.body_geometry is not None:
+            body_geometry = r.body_geometry
     last = results[-1] if results else None
+    tracker_coverage, tracker_ranges = _tracker_stats(results)
     summary = {
         "frames": n,
         "elapsed_s": round(elapsed_s, 3),
@@ -137,6 +172,8 @@ def _summarize(
         "face": face_info,
         "osc": osc_info,
         "tracker_modes": mode_counts,
+        "tracker_coverage": tracker_coverage,
+        "tracker_position_ranges": tracker_ranges,
         "pose_score_mean": round(float(np.mean(pose_scores)), 4) if pose_scores else None,
         "pose_detect_ratio": round(sum(1 for s in pose_scores if s > 0) / n, 4) if n else None,
         "face_detect_ratio": round(face_present / n, 4) if n else None,
@@ -144,6 +181,8 @@ def _summarize(
         "timings_ms_median": _median_dict([r.timings_ms for r in results]),
         "last_expressions": last_expr,
         "calibration_progress": list(calib_progress),
+        "body_calibration_progress": list(body_progress),
+        "body_geometry": body_geometry,
         "last_tracker": last.tracker_solution.to_dict() if last and last.tracker_solution else None,
         "preview": preview_path,
     }
@@ -162,13 +201,95 @@ def _make_pipeline(args: argparse.Namespace, osc: OscClient | None, pose, face) 
         face_calib_frames=args.face_calib,
         yaw_offset_deg=args.yaw_offset,
         smooth_alpha=args.smooth,
+        body_calib_frames=args.body_calib,
     )
     return MocapPipeline(pose_estimator=pose, face_estimator=face, osc=osc, config=cfg)
+
+
+def _run_capture(
+    cap: cv2.VideoCapture,
+    args: argparse.Namespace,
+    pipeline: MocapPipeline,
+    source_info: dict,
+    *,
+    is_camera: bool,
+) -> tuple[list[FrameResult], float, str | None, str | None]:
+    """Process frames from an opened cv2 capture; shared by camera and video modes."""
+    results: list[FrameResult] = []
+    last_frame: np.ndarray | None = None
+    writer: cv2.VideoWriter | None = None
+    out_video_path: str | None = None
+    if args.out_video:
+        outv = Path(args.out_video)
+        outv.parent.mkdir(parents=True, exist_ok=True)
+        fps_out = float(source_info.get("reported_fps") or 30.0)
+        if not (0.5 <= fps_out <= 240.0):
+            fps_out = 30.0
+        width = int(source_info.get("width") or 0)
+        height = int(source_info.get("height") or 0)
+        if width > 0 and height > 0:
+            writer = cv2.VideoWriter(str(outv), cv2.VideoWriter_fourcc(*"mp4v"), fps_out, (width, height))
+            if writer.isOpened():
+                out_video_path = str(outv.resolve())
+            else:
+                print(f"warning: cannot open --out-video {outv}", file=sys.stderr)
+                writer = None
+
+    t_start = time.perf_counter()
+    fails = 0
+    try:
+        while True:
+            if args.frames and len(results) >= args.frames:
+                break
+            if args.duration and (time.perf_counter() - t_start) >= args.duration:
+                break
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                if is_camera:
+                    fails += 1
+                    if fails > 10:
+                        print("error: camera read failed repeatedly", file=sys.stderr)
+                        break
+                    continue
+                break  # end of video file
+            fails = 0
+            res = pipeline.process_frame(frame)
+            results.append(res)
+            last_frame = frame
+            if writer is not None:
+                ann_frame = annotate_frame(frame, res)
+                if ann_frame.shape[1] != width or ann_frame.shape[0] != height:
+                    ann_frame = cv2.resize(ann_frame, (width, height))
+                writer.write(ann_frame)
+            if len(results) % 100 == 0:
+                print(
+                    f"frame={len(results)} mode={res.tracker_solution.mode if res.tracker_solution else 'none'} "
+                    f"total_ms={res.timings_ms.get('total', 0):.1f}",
+                    file=sys.stderr,
+                )
+    except KeyboardInterrupt:
+        pass
+    finally:
+        elapsed = time.perf_counter() - t_start
+        cap.release()
+        if writer is not None:
+            writer.release()
+
+    preview_path = None
+    if args.out and last_frame is not None:
+        out = Path(args.out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        ann = annotate_frame(last_frame, results[-1], extra_text=f"fps={len(results) / max(elapsed, 1e-9):.1f}")
+        cv2.imwrite(str(out), ann)
+        preview_path = str(out.resolve())
+    return results, elapsed, preview_path, out_video_path
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
+    if args.image and args.video:
+        parser.error("--image and --video are mutually exclusive")
 
     pose = None
     face = None
@@ -258,6 +379,48 @@ def main(argv: list[str] | None = None) -> int:
             osc.close()
         return 0
 
+    # ---------------- offline video mode ----------------
+    if args.video:
+        cap = cv2.VideoCapture(args.video)
+        if not cap.isOpened():
+            print(f"error: cannot open video {args.video}", file=sys.stderr)
+            return 2
+        vid_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        vid_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        vid_fps = float(cap.get(cv2.CAP_PROP_FPS))
+        vid_n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        video_info = {
+            "mode": "video",
+            "path": str(Path(args.video)),
+            "width": vid_w,
+            "height": vid_h,
+            "reported_fps": vid_fps,
+            "reported_frames": vid_n,
+            "duration_s": round(vid_n / vid_fps, 3) if vid_fps > 0 else None,
+        }
+        results, elapsed, preview_path, out_video_path = _run_capture(
+            cap, args, pipeline, video_info, is_camera=False
+        )
+        summary = _summarize(
+            results,
+            elapsed_s=elapsed,
+            camera_info=video_info,
+            pose_info=pose_info,
+            face_info=face_info,
+            osc_info={
+                "dry_run": args.dry_run,
+                "host": args.osc_host,
+                "port": args.osc_port,
+                "sent_messages": sum(r.sent_messages for r in results),
+            },
+            preview_path=preview_path,
+        )
+        summary["video_output"] = out_video_path
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        if osc is not None:
+            osc.close()
+        return 0
+
     # ---------------- camera mode ----------------
     if sys.platform.startswith("win"):
         cap = cv2.VideoCapture(args.camera, cv2.CAP_DSHOW)
@@ -276,51 +439,9 @@ def main(argv: list[str] | None = None) -> int:
     cam_fps = float(cap.get(cv2.CAP_PROP_FPS))
     camera_info = {"mode": "camera", "index": args.camera, "width": cam_w, "height": cam_h, "reported_fps": cam_fps}
 
-    results: list[FrameResult] = []
-    last_frame: np.ndarray | None = None
-    last_annotated: np.ndarray | None = None
-    t_start = time.perf_counter()
-    fails = 0
-    try:
-        while True:
-            if args.frames and len(results) >= args.frames:
-                break
-            if args.duration and (time.perf_counter() - t_start) >= args.duration:
-                break
-            ok, frame = cap.read()
-            if not ok or frame is None:
-                fails += 1
-                if fails > 10:
-                    print("error: camera read failed repeatedly", file=sys.stderr)
-                    break
-                continue
-            fails = 0
-            res = pipeline.process_frame(frame)
-            results.append(res)
-            last_frame = frame
-            if args.frames == 0 and args.duration == 0 and (len(results) % 30 == 0):
-                print(
-                    f"frame={len(results)} mode={res.tracker_solution.mode if res.tracker_solution else 'none'} "
-                    f"total_ms={res.timings_ms.get('total', 0):.1f}",
-                    file=sys.stderr,
-                )
-            if args.frames and len(results) >= args.frames:
-                break
-    except KeyboardInterrupt:
-        pass
-    finally:
-        elapsed = time.perf_counter() - t_start
-        cap.release()
-
-    preview_path = None
-    if args.out and last_frame is not None:
-        out = Path(args.out)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        last_res = results[-1]
-        ann = annotate_frame(last_frame, last_res, extra_text=f"fps={len(results) / max(elapsed, 1e-9):.1f}")
-        cv2.imwrite(str(out), ann)
-        preview_path = str(out.resolve())
-
+    results, elapsed, preview_path, out_video_path = _run_capture(
+        cap, args, pipeline, camera_info, is_camera=True
+    )
     summary = _summarize(
         results,
         elapsed_s=elapsed,
@@ -335,6 +456,8 @@ def main(argv: list[str] | None = None) -> int:
         },
         preview_path=preview_path,
     )
+    if out_video_path:
+        summary["video_output"] = out_video_path
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     if osc is not None:
         osc.close()

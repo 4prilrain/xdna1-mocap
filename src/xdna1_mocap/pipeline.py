@@ -11,7 +11,14 @@ import numpy as np
 from vrc_osc import OscClient, TrackerPose, send_trackers
 
 from .expressions import ExpressionMapper, estimate_head_yaw, raw_metrics
-from .trackers import TrackerCalibration, TrackerSolution, solve_trackers
+from .trackers import (
+    BodyCalibrator,
+    BodyGeometry,
+    TrackerCalibration,
+    TrackerSolution,
+    estimate_yaw_from_coco,
+    solve_trackers,
+)
 
 __all__ = ["PipelineConfig", "FrameResult", "MocapPipeline", "annotate_frame"]
 
@@ -33,6 +40,7 @@ class PipelineConfig:
     face_calib_frames: int = 0
     yaw_offset_deg: float = 0.0
     smooth_alpha: float = 0.5  # 1.0 = no smoothing, lower = smoother/slower
+    body_calib_frames: int = 0  # upright full-body samples; 0 = legacy per-frame bbox scale
 
 
 @dataclass
@@ -49,6 +57,9 @@ class FrameResult:
     sent_messages: int = 0
     calibrating: bool = False
     calibration_progress: tuple[int, int] = (0, 0)
+    body_calibrating: bool = False
+    body_calibration_progress: tuple[int, int] = (0, 0)
+    body_geometry: dict[str, Any] | None = None
     reasons: list[str] = field(default_factory=list)
 
 
@@ -85,6 +96,13 @@ class MocapPipeline:
         self._prev_expr: dict[str, float] = {}
         self._prev_yaw: float | None = None
         self._face_lost_sent = False
+        self._body_calibrator: BodyCalibrator | None = None
+        self._body_geometry: BodyGeometry | None = None
+        if self.config.body_calib_frames > 0:
+            self._body_calibrator = BodyCalibrator(
+                target_frames=self.config.body_calib_frames,
+                calibration=self.tracker_calibration,
+            )
 
     # ------------------------------------------------------------------ helpers
     def _face_roi(self, frame_shape: tuple[int, ...], det: Any) -> tuple[float, float, float]:
@@ -202,13 +220,33 @@ class MocapPipeline:
         # 3) Tracker solve
         t0 = time.perf_counter()
         if det is not None:
-            solution = solve_trackers(
-                det,
-                frame_bgr.shape,
-                calibration=self.tracker_calibration,
-                head_yaw_deg=face_yaw,
-                mirror=cfg.mirror,
-            )
+            if self._body_calibrator is not None and self._body_geometry is None:
+                geo = self._body_calibrator.add(det, frame_bgr.shape)
+                result.body_calibrating = True
+                result.body_calibration_progress = self._body_calibrator.progress
+                if geo is not None:
+                    self._body_geometry = geo
+                    result.body_geometry = geo.to_dict()
+                yaw = face_yaw if face_yaw is not None else estimate_yaw_from_coco(
+                    det.keypoints, mirror=cfg.mirror
+                )
+                solution = TrackerSolution(
+                    poses={},
+                    head=TrackerPose(position=(0.0, 0.0, 0.0), rotation=(0.0, yaw, 0.0))
+                    if yaw is not None else None,
+                    head_has_position=False,
+                    mode="calibrating",
+                    reasons=["body calibration: keep full body visible"],
+                )
+            else:
+                solution = solve_trackers(
+                    det,
+                    frame_bgr.shape,
+                    calibration=self.tracker_calibration,
+                    head_yaw_deg=face_yaw,
+                    mirror=cfg.mirror,
+                    fixed_geometry=self._body_geometry,
+                )
         elif face_yaw is not None:
             solution = TrackerSolution(
                 poses={},

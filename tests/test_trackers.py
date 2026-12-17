@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import numpy as np
 
 from xdna1_mocap.trackers import (
+    BodyCalibrator,
     TrackerCalibration,
     estimate_yaw_from_coco,
     solve_trackers,
@@ -139,6 +140,60 @@ class TrackerTests(unittest.TestCase):
         bad = SimpleNamespace(xyxy=(0, 0, 10, 10), keypoints=np.zeros((5, 3)))
         with self.assertRaises(ValueError):
             solve_trackers(bad, self.shape, self.calib)
+
+    def test_lateral_motion_preserved_with_frame_center_origin(self) -> None:
+        det = make_detection()
+        det.xyxy = (500.0, 60.0, 980.0, 660.0)
+        det.keypoints[:, 0] += 100.0
+        sol = solve_trackers(det, self.shape, self.calib, head_yaw_deg=0.0)
+        mpp = 1.75 / 600.0
+        self.assertAlmostEqual(sol.poses[1].position[0], 100.0 * mpp, places=4)
+        self.assertGreater(sol.poses[1].position[0], 0.0)
+
+    def test_fixed_geometry_overrides(self) -> None:
+        sol = solve_trackers(
+            self.det, self.shape, self.calib, head_yaw_deg=0.0,
+            meters_per_pixel=0.01, ground_y_px=680.0, origin_x_px=300.0,
+        )
+        self.assertEqual(sol.mode, "full_body")
+        self.assertAlmostEqual(sol.meters_per_pixel, 0.01, places=6)
+        hip = sol.poses[1].position
+        self.assertAlmostEqual(hip[0], (640.0 - 300.0) * 0.01, places=4)
+        self.assertAlmostEqual(hip[1], (680.0 - 360.0) * 0.01, places=4)
+        foot = sol.poses[3].position
+        self.assertAlmostEqual(foot[1], (680.0 - 640.0) * 0.01, places=4)
+
+    def test_body_calibrator_uses_p90_torso_and_freezes_geometry(self) -> None:
+        cal = BodyCalibrator(target_frames=10, calibration=self.calib)
+        bent = make_detection()
+        bent.keypoints[5, 1] = 344.0
+        bent.keypoints[6, 1] = 344.0  # shoulders near hips -> foreshortened torso
+        # Nine upright frames and one bent frame: p90 must ignore the bent sample.
+        self.assertIsNone(cal.add(bent, self.shape))
+        self.assertEqual(cal.progress, (1, 10))
+        geo = None
+        for _ in range(9):
+            geo = cal.add(self.det, self.shape)
+        self.assertIsNotNone(geo)
+        assert geo is not None
+        self.assertTrue(cal.ready)
+        torso_px = 180.0  # shoulder midpoint y=180, hip midpoint y=360
+        expected_mpp = (1.75 * 0.2857) / torso_px
+        self.assertAlmostEqual(geo.meters_per_pixel, expected_mpp, places=6)
+        self.assertAlmostEqual(geo.origin_x_px, 640.0, places=3)
+        self.assertAlmostEqual(geo.ground_y_px, 640.0 + 0.05 / expected_mpp, places=2)
+        self.assertEqual(geo.torso_px, torso_px)
+        self.assertEqual(geo.samples, 10)
+        # Subsequent frames reuse the frozen geometry without adding samples.
+        self.assertIs(cal.add(self.det, self.shape), geo)
+        self.assertEqual(cal.progress, (10, 10))
+
+    def test_body_calibrator_rejects_incomplete_body(self) -> None:
+        cal = BodyCalibrator(target_frames=2, calibration=self.calib)
+        det = make_detection()
+        det.keypoints[15, 2] = 0.05
+        self.assertIsNone(cal.add(det, self.shape))
+        self.assertEqual(cal.progress, (0, 2))
 
     def test_to_dict(self) -> None:
         sol = solve_trackers(self.det, self.shape, self.calib, head_yaw_deg=5.0)

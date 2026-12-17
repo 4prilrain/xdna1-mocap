@@ -180,6 +180,34 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(r1.sent_messages, 1)  # neutral face blob once
         self.assertEqual(r2.sent_messages, 0)
 
+    def test_body_calibration_gates_body_trackers(self) -> None:
+        osc = FakeOsc()
+        pipe = MocapPipeline(
+            pose_estimator=FakePose([self.det]),
+            face_estimator=None,
+            osc=osc,
+            config=PipelineConfig(body_calib_frames=2, smooth_alpha=1.0),
+        )
+        r1 = pipe.process_frame(FRAME)
+        self.assertTrue(r1.body_calibrating)
+        self.assertEqual(r1.body_calibration_progress, (1, 2))
+        self.assertEqual(r1.tracker_solution.mode, "calibrating")
+        self.assertFalse(any(a.endswith("/position") for a, _ in osc.calls))
+
+        r2 = pipe.process_frame(FRAME)
+        self.assertTrue(r2.body_calibrating)
+        self.assertEqual(r2.body_calibration_progress, (2, 2))
+        self.assertIsNotNone(r2.body_geometry)
+        self.assertFalse(any(a.endswith("/position") for a, _ in osc.calls))
+
+        osc.calls.clear()
+        r3 = pipe.process_frame(FRAME)
+        self.assertFalse(r3.body_calibrating)
+        self.assertEqual(r3.tracker_solution.mode, "full_body")
+        expected_mpp = (1.75 * 0.2857) / 180.0
+        self.assertAlmostEqual(r3.tracker_solution.meters_per_pixel, expected_mpp, places=6)
+        self.assertEqual(r3.sent_messages, 7 * 2 + 2)
+
     def test_smoothing(self) -> None:
         pipe = MocapPipeline(
             osc=None,

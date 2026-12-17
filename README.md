@@ -19,12 +19,14 @@
 
 | 测试 | 结果 |
 |---|---|
-| 单元测试（合成关键点 + 真 UDP 回环，不需要模型/硬件） | **25/25 通过** |
+| 单元测试（合成关键点 + 真 UDP 回环，不需要模型/硬件） | **30/30 通过** |
 | 离线 `bus.jpg`，NPU pose，`--dry-run` | NPU 加载 1.46 s，warmup 13.2 ms，单帧总耗时 23.3 ms；最强目标 `full_body`，8 个身体 tracker + head 全部生成；`meters_per_pixel=0.003471` |
 | **实机摄像头 90 帧**（头肩近景，NPU pose + CPU FP32 面捕，20 帧中性校准） | 3.018 s，**29.82 fps**（受 30 fps 摄像头限制）；pose 100% 检出，face 70/90 帧（校准 20 帧跳过，检出帧 presence 均值 22.08）；中位耗时 pose 19.73 ms / face 5.90 ms / solve 0.07 ms / send 0.21 ms / 总计 25.98 ms |
 | 实机帧模式与输出 | 当前头肩构图 → `mode=head_only`（不伪造身体 tracker）；head yaw 校准后末帧 -4.95° |
 | 真 UDP 监听（`127.0.0.1:9500`） | 收到 **160 包** = 90 × `/tracking/trackers/head/rotation` + 70 × `/tracking/face/v1`；face blob 全部恰好 **102 字节**，可解码 |
 | 真实全身图（`bus.jpg`） | 8 个身体 tracker（hip/chest/feet/knees/elbows）+ head 生成，位置按盒高比例换算 |
+| **公开视频全身验证**（Wikimedia Commons 固定机位全身视频，1280×720@25fps，526 帧，`--body-calib 60 --smooth 1 --no-face`） | **34.13 fps** 吞吐（含解码与写标注视频）；pose 100% 检出、均值 0.9316；校准 60 帧后 **466 帧 `full_body`**，8 个身体 tracker 覆盖率 100%；hip Y 0.44–1.09 m（站立 ~1.0 m、深蹲 0.53 m），hip X 不再钉死为 0；详见 [docs/VIDEO_VERIFICATION.md](docs/VIDEO_VERIFICATION.md) |
+| 实机摄像头全身 FBT | 尚未做（本机摄像头只有头肩构图；用户不方便后退到 2–2.5 m，改用公开视频验证） |
 | VRChat 客户端内验证 | **尚未做**：本次测试期间 VRChat/Steam/SteamVR 均未运行，只验证到真实 UDP 包层 |
 
 实机抓到过一次运动模糊帧（face presence 降到阈值边缘 11.1），提示：面捕对运动模糊、眼镜反光和强逆光敏感，后续需要跨帧确认和 presence 阈值/ROI 调优。
@@ -63,18 +65,36 @@ python -m xdna1_mocap `
   --face-model D:\RyzenAI-Test\models_face\face_landmark_barracuda.onnx `
   --face-provider cpu `
   --face-calib 20 `
+  --body-calib 60 `
   --osc-host 127.0.0.1 --osc-port 9000 `
   --out D:\RyzenAI-Test\live\mocap_live_preview.jpg
 ```
 
 - `--face-calib 20`：前 20 个有效人脸帧用来校准中性脸（表情与 head yaw 零点），这 20 帧不发送 face blob；校准期间保持中性表情面对镜头约 0.7 秒。`0` 表示用内置默认中性值（不同脸型/眼镜可能偏差大）。
 - 当前只有头肩入镜时自动进入 `head_only` 模式：只发 `/tracking/trackers/head/rotation`（VRChat 只用其 yaw 做跟踪空间对齐）和 face blob，不会伪造身体 tracker。
-- 想测全身 FBT：后退到约 2–2.5 m，让头顶到脚完整入镜（人物框不碰画面边缘），肩/髋/膝/踝可见 → 自动进入 `full_body`，发送 1..8 号 tracker + head position/rotation + face blob。
+- 想测全身 FBT：后退到约 2–2.5 m，让头顶到脚完整入镜（人物框不碰画面边缘），肩/髋/膝/踝可见 → 自动进入 `full_body`，发送 1..8 号 tracker + head position/rotation + face blob。**强烈建议同时加 `--body-calib 60`**：前 60 个全身帧（约 2 秒）保持全身入镜、尽量自然站立，程序取躯干像素长度的 90 分位数标定 `meters_per_pixel`，并用踝部中位数冻结地面线与画面中心 X 原点；校准期间只发 head rotation、不发身体 tracker。不加时退回每帧人物框高度换算，深蹲/举臂时尺度会随框高剧烈变化（实测会漂移 2 倍以上）。
+- 相机与人的距离固定后标定只做一次；若移动机位、换人（`--user-height` 改变）或明显前后走，需要重启重新标定。
 - `--dry-run`：不开 UDP socket，只计算并输出 JSON 摘要。
 - `--no-trackers` / `--no-face-blob`：分别关闭 tracker 或面捕输出。
 - `--face-side 420 --face-center 640,420`：手动固定面部 ROI（自动 ROI 依赖 COCO 头部关键点；眼镜/远距离/遮挡时可手动覆盖）。
 - `--smooth 0.5`：EMA 系数，1.0 关闭平滑。
 - 按 Ctrl+C 结束；`--frames N` 或 `--duration 秒` 可限时跑。
+
+### 离线公开视频验证（无需本人退后）
+
+```powershell
+python -m xdna1_mocap `
+  --video D:\RyzenAI-Test\ref\videos\kettlebell_waiters_squat.webm `
+  --pose-model ...\yolov8n-pose_cut_xint8.onnx --pose-provider npu `
+  --xclbin ...\4x4_genuine.xclbin --cache-dir ...\cache_pose `
+  --body-calib 60 --no-face --no-face-blob --smooth 1 `
+  --dry-run --frames 0 `
+  --out-video out_annotated.mp4 --out last_frame.jpg
+```
+
+- `--video`：读取离线视频（webm/mp4 等 OpenCV 可解码格式），`--frames 0` 表示处理全部帧；`--out-video` 写出标注视频，`--out` 写出末帧预览图。
+- 摘要 JSON 新增 `tracker_modes`、`tracker_coverage`、`tracker_position_ranges`、`body_calibration_progress` 和 `body_geometry`，用于核对每帧模式、各 tracker 覆盖率与米制坐标范围。
+- 公开测试视频来源、许可（CC BY-SA 4.0，Wikimedia Commons，作者 Cavemantraining）、帧数差异（容器 552 帧 / OpenCV 实解 526 帧）、首轮暴露的问题与修复前后数据见 [docs/VIDEO_VERIFICATION.md](docs/VIDEO_VERIFICATION.md)。测试视频本身不随仓库分发。
 
 ### 离线单图 / 冒烟测试
 
@@ -105,7 +125,7 @@ python scripts\osc_listen.py --port 9000 --seconds 5
 **能做：**
 
 - XDNA1 NPU 姿态检测（YOLOv8n-pose，XINT8，head-cut 9 输出），~20 ms/帧；CPU 面捕 468 点，~6 ms/帧；总流水线 1280×720 下 30 fps 跑满摄像头。
-- 2D COCO-17 → 2.5D 身体 tracker 位置：用 `user_height_m` 与人物框高度换算米制坐标，`+Y` 向上、`+X` 向右、以髋部为 X 原点、地面为 Y=0；髋/胸/双脚/双膝/可选双肘。
+- 2D COCO-17 → 2.5D 身体 tracker 位置：`--body-calib` 标定后使用固定 `meters_per_pixel`、冻结地面线与画面中心水平原点，`+Y` 向上、`+X` 向右、地面为 Y=0；髋/胸/双脚/双膝/可选双肘。未标定时退回 `user_height_m` / 人物框高度逐帧换算（仅建议单图或临时测试）。
 - 完整全身门控：肩/髋/膝/踝可见且人物框不贴边才发身体 tracker；否则回退 head-only，不发送坏数据。
 - 468 点 → 16 个 Unified Expressions 键的几何启发式映射：`EyeClosed/EyeWide/BrowInnerUp/BrowOuterUp/BrowLowerer/JawOpen/MouthClosed/MouthCornerPull/MouthFrown`（左/右）；其余 86 键补 0 占位，凑满 102 字节。
 - 真实 UDP OSC 输出，head yaw 与中性表情支持校准。
@@ -115,7 +135,7 @@ python scripts\osc_listen.py --port 9000 --seconds 5
 - **不是 3D 动捕**：单目 2.5D 基线所有 tracker 的 Z=0，身体旋转全为 0，只适合画面平面内的左右/上下/蹲起/抬手；前后迈步、转身、精细 3D 姿态需要单目 3D lifter（如 MotionBERT/RTMPose3D/HMR 类）或多相机。
 - 身体位置没有滤波，关键点抖动会直接传到 tracker；脸部表情只有 EMA 平滑。
 - 面捕只覆盖 16 键，没有 EyeLook 眼动、Cheek、LipFunnel/Pucker、Tongue、Jaw 左右/前后；眼镜反光、强逆光、运动模糊会降低 presence 或让表情漂移；面捕仍走 CPU FP32（`facemesh-xint8` 已实测 XDNA1 NPU 误差 30.77 px 不可用）。
-- 全身 `full_body` 只在 `bus.jpg` 离线图和合成测试上验证，**没有在真实摄像头全身构图下实测**；VRChat 客户端内也尚未实测。
+- 全身 `full_body` 已在公开固定机位全身视频（526 帧，站姿/过顶举/深蹲/弯腰）上验证轨迹合理性与 8 点覆盖率，但**没有在实机摄像头全身构图下实测**（本机摄像头只能头肩入镜）；VRChat 客户端内也尚未实测。固定 `--body-calib` 假设机位、人物与距离不变；单目尺度依赖 `user_height_m` 与躯干比例假设（0.2857），过顶举臂时肘部估算偏高，前后迈步/转身仍无 Z 与身体旋转。
 - 单人物（取最高分检测）；姿态阈值默认 0.35；不处理多人切换。
 
 ## 开发与测试
@@ -126,18 +146,19 @@ $env:PYTHONPATH = "$root\xdna1-mocap\src;$root\xdna1-pose;$root\facemesh-xint8;$
 python -m unittest discover -s tests -v
 ```
 
-25 个测试覆盖：几何表情映射（中性、单眼闭合、睁大、张嘴、微笑/皱眉、抬眉/压眉）、head yaw、全身/半身门控与米制坐标换算、OSC tracker/head/face 消息发送、校准帧门控、人脸丢失复位、EMA 平滑、真实 UDP 回环解码。
+30 个测试覆盖：几何表情映射（中性、单眼闭合、睁大、张嘴、微笑/皱眉、抬眉/压眉）、head yaw、全身/半身门控与米制坐标换算、水平运动保留（固定画面中心原点）、固定几何覆盖、`BodyCalibrator`（p90 躯干标定、过滤残缺身体）、OSC tracker/head/face 消息发送、校准帧门控、身体校准门控、人脸丢失复位、EMA 平滑、真实 UDP 回环解码。
 
 ## 目录
 
 ```
 src/xdna1_mocap/
-  __main__.py      CLI：摄像头/离线图 → 流水线 → OSC，JSON 摘要 + 预览图
-  pipeline.py      单帧编排：pose/face ROI、校准、平滑、OSC 发送、标注
+  __main__.py      CLI：摄像头/离线视频/离线图 → 流水线 → OSC，JSON 摘要 + 预览图/标注视频
+  pipeline.py      单帧编排：pose/face ROI、身体与面部校准、平滑、OSC 发送、标注
   expressions.py   468 landmarks → Unified Expressions 子集 + head yaw
-  trackers.py      COCO-17 → VRChat 8 点 tracker 位置求解与全身门控
+  trackers.py      COCO-17 → VRChat 8 点 tracker 位置求解、全身门控与 BodyCalibrator
 scripts/osc_listen.py   本地 OSC 抓包/解码探针
-tests/                   25 个离线单元测试 + UDP 回环
+docs/VIDEO_VERIFICATION.md  公开视频验证方法、许可、数据与局限
+tests/                   30 个离线单元测试 + UDP 回环
 ```
 
 ## 许可

@@ -3,9 +3,12 @@
 This is a deliberately simple, explainable baseline:
 
 * Full-body mode requires shoulders, hips, knees and ankles visible and the
-  person box not touching the frame border. Scale comes from ``user_height_m``
-  divided by the box height; positions are metres with +Y up and the hip
-  centered at X=0. Z is 0 for every tracker: single-camera depth is not solved
+  person box not touching the frame border. Positions are metres with +Y up and
+  X=0 at the horizontal center of the frame (so lateral motion is preserved).
+  Pass a ``BodyGeometry`` from ``BodyCalibrator`` (90th-percentile torso scale
+  over a fixed window, frozen ground line and origin) for stable heights; the
+  fallback scale is ``user_height_m`` / box height, which is sensitive to arms
+  and squatting. Z is 0 for every tracker: single-camera depth is not solved
   yet, so the avatar moves correctly left/right/up/down (and squats/arm raises
   in the picture plane) but does not see forward/backward steps.
 * If the body is not fully visible (e.g. head-and-shoulders webcam framing),
@@ -20,6 +23,7 @@ The output is a valid first closed-loop signal, not production FBT. A real
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from statistics import median
 from typing import Any
 
 import numpy as np
@@ -29,6 +33,8 @@ from vrc_osc.trackers import TRACKER_ROLES, TrackerPose
 __all__ = [
     "TrackerCalibration",
     "TrackerSolution",
+    "BodyGeometry",
+    "BodyCalibrator",
     "estimate_yaw_from_coco",
     "solve_trackers",
 ]
@@ -62,11 +68,99 @@ class TrackerCalibration:
     border_margin_px: float = 4.0
     head_height_offset_m: float = 0.08
     min_box_height_px: float = 80.0
-
-    # Alias kept for readability at call sites.
+    # Fixed horizontal origin for world-space tracker output (fraction of frame width).
+    # Using the frame center instead of the hip prevents hip X from being pinned to 0.
+    origin_x_fraction: float = 0.5
+    # Anthropometric defaults for one-shot full-body calibration:
+    torso_ratio: float = 0.2857          # shoulder-to-hip length / body height (~0.50 m at 1.75 m)
+    foot_height_m: float = 0.05          # ankle joint height above the sole/ground
     @property
     def min_visibility(self) -> float:
         return self.min_full_body_visibility
+
+
+@dataclass(frozen=True)
+class BodyGeometry:
+    """Fixed static-camera body geometry from a neutral upright full-body calibration."""
+
+    meters_per_pixel: float
+    ground_y_px: float
+    origin_x_px: float
+    torso_px: float
+    samples: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "meters_per_pixel": round(self.meters_per_pixel, 6),
+            "ground_y_px": round(self.ground_y_px, 2),
+            "origin_x_px": round(self.origin_x_px, 2),
+            "torso_px": round(self.torso_px, 2),
+            "samples": self.samples,
+        }
+
+
+class BodyCalibrator:
+    """Collect a full-body calibration window and freeze metres/pixel + ground line + origin.
+
+    Per-frame bbox height is unstable for 3D-looking positions: bbox grows with arms
+    overhead and shrinks when bending/squatting, which inflates/deflates the scale
+    and made hip height jump by >2x in the kettlebell test video. This calibrator
+    estimates a single scale from the 90th percentile of torso length (shoulder-mid
+    to hip-mid) over ``target_frames`` full-body frames and freezes the ground line
+    from median ankle positions. The 90th percentile rejects foreshortened bent-over
+    frames without requiring a perfect neutral pose every frame. Intended for a
+    fixed camera and a person who stays at roughly the same distance.
+    """
+
+    def __init__(self, target_frames: int = 20, calibration: TrackerCalibration | None = None):
+        if target_frames < 1:
+            raise ValueError("target_frames must be >= 1")
+        self.target_frames = int(target_frames)
+        self.calibration = calibration or TrackerCalibration()
+        self._torsos: list[float] = []
+        self._ankles: list[float] = []
+        self._widths: list[float] = []
+        self.geometry: BodyGeometry | None = None
+
+    @property
+    def progress(self) -> tuple[int, int]:
+        return len(self._torsos), self.target_frames
+
+    @property
+    def ready(self) -> bool:
+        return self.geometry is not None
+
+    def add(self, detection: Any, frame_shape: tuple[int, ...]) -> BodyGeometry | None:
+        """Feed one detection; returns the frozen geometry when calibration completes."""
+        if self.geometry is not None:
+            return self.geometry
+        reasons, bbox = _full_body_gate(detection, frame_shape, self.calibration)
+        if reasons or bbox is None:
+            return None
+        kpts = np.asarray(detection.keypoints, dtype=np.float32)
+        shoulder_mid = 0.5 * (kpts[LEFT_SHOULDER, :2] + kpts[RIGHT_SHOULDER, :2])
+        hip_mid = 0.5 * (kpts[LEFT_HIP, :2] + kpts[RIGHT_HIP, :2])
+        torso_px = float(np.linalg.norm(shoulder_mid - hip_mid))
+        self._torsos.append(torso_px)
+        self._ankles.append(float(max(kpts[LEFT_ANKLE, 1], kpts[RIGHT_ANKLE, 1])))
+        self._widths.append(float(frame_shape[1]))
+        if len(self._torsos) < self.target_frames:
+            return None
+        ordered = sorted(self._torsos)
+        p90_idx = int(round(0.9 * (len(ordered) - 1)))
+        torso_ref = float(ordered[p90_idx])
+        torso_m = self.calibration.user_height_m * self.calibration.torso_ratio
+        mpp = torso_m / max(torso_ref, 1e-6)
+        ground_y = float(median(self._ankles)) + self.calibration.foot_height_m / mpp
+        width = float(median(self._widths))
+        self.geometry = BodyGeometry(
+            meters_per_pixel=mpp,
+            ground_y_px=ground_y,
+            origin_x_px=width * self.calibration.origin_x_fraction,
+            torso_px=torso_ref,
+            samples=len(self._torsos),
+        )
+        return self.geometry
 
 
 @dataclass
@@ -122,6 +216,46 @@ def _head_rotation_only(yaw: float | None) -> TrackerPose | None:
     return TrackerPose(position=(0.0, 0.0, 0.0), rotation=(0.0, float(yaw), 0.0))
 
 
+def _full_body_gate(
+    detection: Any, frame_shape: tuple[int, ...], cfg: TrackerCalibration
+) -> tuple[list[str], list[float] | None]:
+    """Return (reasons, bbox); full body is usable when reasons is empty and bbox exists."""
+    try:
+        kpts = np.asarray(detection.keypoints, dtype=np.float32)
+    except AttributeError as exc:
+        raise TypeError("detection must expose .keypoints (17,3) and .xyxy") from exc
+    if kpts.shape != (17, 3):
+        raise ValueError(f"expected keypoints (17,3), got {kpts.shape}")
+    if frame_shape is None or len(frame_shape) < 2:
+        raise ValueError("frame_shape (h, w[, c]) is required")
+    height, width = int(frame_shape[0]), int(frame_shape[1])
+    reasons: list[str] = []
+    required_vis = kpts[list(_FULL_BODY_REQUIRED), 2]
+    if float(required_vis.min()) < cfg.min_visibility:
+        for idx in _FULL_BODY_REQUIRED:
+            if float(kpts[idx, 2]) < cfg.min_visibility:
+                reasons.append(f"low visibility: {_KEYPOINT_NAMES[idx]}={float(kpts[idx, 2]):.2f}")
+    bbox: list[float] | None = None
+    try:
+        bbox = [float(v) for v in detection.xyxy]
+    except AttributeError:
+        reasons.append("detection has no xyxy box")
+    if bbox is not None:
+        x1, y1, x2, y2 = bbox
+        box_h = max(0.0, y2 - y1)
+        m = cfg.border_margin_px
+        if x1 <= m or y1 <= m or x2 >= width - m or y2 >= height - m:
+            reasons.append("person box touches frame border")
+        if box_h < cfg.min_box_height_px:
+            reasons.append(f"person box too small ({box_h:.0f}px)")
+        for idx in _FULL_BODY_REQUIRED:
+            x, y = float(kpts[idx, 0]), float(kpts[idx, 1])
+            if x < 0 or x >= width or y < 0 or y >= height:
+                reasons.append("body keypoint outside frame")
+                break
+    return reasons, bbox
+
+
 def solve_trackers(
     detection: Any,
     frame_shape: tuple[int, ...],
@@ -130,8 +264,18 @@ def solve_trackers(
     *,
     mirror: bool = False,
     force_full_body: bool = False,
+    fixed_geometry: BodyGeometry | None = None,
+    meters_per_pixel: float | None = None,
+    ground_y_px: float | None = None,
+    origin_x_px: float | None = None,
 ) -> TrackerSolution:
-    """Turn a COCO-17 person detection into VRChat OSC tracker poses."""
+    """Turn a COCO-17 person detection into VRChat OSC tracker poses.
+
+    Coordinates use +Y up, +X right and the fixed horizontal origin at the frame
+    center (``origin_x_fraction``) so lateral body motion stays visible. Pass a
+    calibrated ``BodyGeometry`` (or explicit overrides) to freeze scale and ground
+    line; otherwise scale falls back to bbox height and ground to bbox bottom.
+    """
     cfg = calibration or TrackerCalibration()
     try:
         kpts = np.asarray(detection.keypoints, dtype=np.float32)
@@ -147,36 +291,7 @@ def solve_trackers(
         head_yaw_deg = estimate_yaw_from_coco(kpts, mirror=mirror)
 
     # ---------- full-body gate ----------
-    reasons: list[str] = []
-    required_vis = kpts[list(_FULL_BODY_REQUIRED), 2]
-    if float(required_vis.min()) < cfg.min_visibility:
-        for idx in _FULL_BODY_REQUIRED:
-            if float(kpts[idx, 2]) < cfg.min_visibility:
-                reasons.append(f"low visibility: {_KEYPOINT_NAMES[idx]}={float(kpts[idx, 2]):.2f}")
-    bbox = None
-    try:
-        bbox = [float(v) for v in detection.xyxy]
-    except AttributeError:
-        reasons.append("detection has no xyxy box")
-    if bbox is not None:
-        x1, y1, x2, y2 = bbox
-        box_h = max(0.0, y2 - y1)
-        m = cfg.border_margin_px
-        if x1 <= m or y1 <= m or x2 >= width - m or y2 >= height - m:
-            reasons.append("person box touches frame border")
-        if box_h < cfg.min_box_height_px:
-            reasons.append(f"person box too small ({box_h:.0f}px)")
-        inside = True
-        for idx in _FULL_BODY_REQUIRED:
-            x, y = float(kpts[idx, 0]), float(kpts[idx, 1])
-            if x < 0 or x >= width or y < 0 or y >= height:
-                inside = False
-                break
-        if not inside:
-            reasons.append("body keypoint outside frame")
-    else:
-        box_h = 0.0
-
+    reasons, bbox = _full_body_gate(detection, frame_shape, cfg)
     can_full_body = bbox is not None and not reasons
     if not can_full_body and not force_full_body:
         return TrackerSolution(
@@ -187,17 +302,26 @@ def solve_trackers(
             meters_per_pixel=None,
             reasons=reasons,
         )
+    if bbox is None:
+        raise ValueError("cannot solve full-body trackers without a person bbox")
 
     # ---------- full body positions ----------
-    x1, y1, x2, y2 = bbox  # type: ignore[misc]
+    if fixed_geometry is not None:
+        if meters_per_pixel is None:
+            meters_per_pixel = fixed_geometry.meters_per_pixel
+        if ground_y_px is None:
+            ground_y_px = fixed_geometry.ground_y_px
+        if origin_x_px is None:
+            origin_x_px = fixed_geometry.origin_x_px
+    x1, y1, x2, y2 = bbox
     box_h = max(1.0, y2 - y1)
-    mpp = float(cfg.user_height_m) / box_h
-    hip_x = float(0.5 * (kpts[LEFT_HIP, 0] + kpts[RIGHT_HIP, 0]))
-    ground_y = float(y2)
+    mpp = float(meters_per_pixel) if meters_per_pixel is not None else float(cfg.user_height_m) / box_h
+    origin_x = float(origin_x_px) if origin_x_px is not None else width * cfg.origin_x_fraction
+    ground_y = float(ground_y_px) if ground_y_px is not None else float(y2)
 
     def to_vr(px: float, py: float, z: float = 0.0) -> tuple[float, float, float]:
         return (
-            (float(px) - hip_x) * mpp,
+            (float(px) - origin_x) * mpp,
             max(0.0, (ground_y - float(py)) * mpp),
             float(z),
         )

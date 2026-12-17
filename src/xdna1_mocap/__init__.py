@@ -7,7 +7,14 @@ Public API:
 """
 
 from .expressions import ExpressionMapper, estimate_head_yaw, raw_metrics
-from .trackers import TrackerCalibration, TrackerSolution, estimate_yaw_from_coco, solve_trackers
+from .trackers import (
+    BodyCalibrator,
+    BodyGeometry,
+    TrackerCalibration,
+    TrackerSolution,
+    estimate_yaw_from_coco,
+    solve_trackers,
+)
 
 __version__ = "0.1.0"
 
@@ -16,6 +23,8 @@ __all__ = [
     "ExpressionMapper",
     "estimate_head_yaw",
     "raw_metrics",
+    "BodyCalibrator",
+    "BodyGeometry",
     "TrackerCalibration",
     "TrackerSolution",
     "estimate_yaw_from_coco",
